@@ -163,7 +163,16 @@ Every preset bundles four static TrueType weights (`Regular`, `Medium`, `SemiBol
 
 ## Quick Start
 
-### Prerequisites
+### Download Prebuilt Windows 11 Packages
+
+Download either package from the [Releases](https://github.com/Dawnistrator/Lunatify/releases) page (both include `lunatify.exe`, bundled fonts, preview covers, and licenses, with no extra runtime or VC++ Redistributable required):
+
+- **Installer (`Lunatify-0.1.0-windows-x86_64-setup.exe`):** Installs per-user by default (or system-wide via dialog) with Start Menu / Desktop shortcuts and a standard Windows uninstaller.
+- **Portable (`Lunatify-0.1.0-windows-x86_64-portable.zip`):** Extract anywhere and run `lunatify.exe` directly.
+
+### Build from Source
+
+#### Prerequisites
 
 - **Rust toolchain (Edition 2024):** Verified on Windows 11 with `rustc 1.99.1` (`stable-x86_64-pc-windows-gnu` MinGW64 + `windres` + `libdwmapi.a`, or `x86_64-pc-windows-msvc`).
 - **Spotify Premium account** and a personal `Spotify Client ID`.
@@ -177,6 +186,12 @@ cargo build --release
 ```
 
 You can also run [start-lunatify.bat](start-lunatify.bat) on Windows. It launches `target\release\lunatify.exe` directly, builds it automatically on first run, and accepts `--rebuild` or `--debug`.
+
+To package both the Portable ZIP and Inno Setup Windows installer into `dist\`:
+
+```powershell
+.\packaging\build-dist.ps1 -Rebuild
+```
 
 ### First-Run Spotify Setup
 
@@ -246,6 +261,7 @@ Lunatify/
 ├── ui/                    # Declarative Slint 1.19.1 views, components, icons, and 6 themes
 ├── assets/                # Bundled IBM Plex Sans, JetBrains Mono, lunatify.ico/svg, preview covers
 ├── docs/                  # Architecture blueprint and 14 headless preview renders
+├── packaging/             # Inno Setup 6 installer script (lunatify.iss) & dist packager
 └── start-lunatify.bat     # Windows release launcher (--rebuild / --debug)
 ```
 
