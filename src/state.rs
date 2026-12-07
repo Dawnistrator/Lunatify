@@ -31,6 +31,7 @@ use crate::{AppWindow, MiniPlayerWindow};
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
 const MAX_CONCURRENT_COVER_FETCHES: usize = 6;
 const CACHE_USAGE_REFRESH_THROTTLE_MS: u64 = 1500;
+const MAX_PLAYBACK_WINDOW: usize = 250;
 
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,9 +57,12 @@ pub enum UiUpdate {
     CatalogLoaded(CatalogSnapshot),
     CatalogCleared,
     PlaylistLoading(bool),
-    PlaylistTracksLoaded {
+    PlaylistTracksPage {
         playlist_uri: String,
         tracks: Vec<CatalogTrack>,
+        total_items: i32,
+        reset: bool,
+        is_done: bool,
     },
     AlbumTracksLoaded {
         album_uri: String,
@@ -193,12 +197,18 @@ struct CatalogFetchOutcome {
     user_id: String,
     snapshot: CatalogSnapshot,
     from_cache: bool,
+    is_final: bool,
+}
+
+enum PlaylistStreamEvent {
+    Page(spotify_api::PlaylistPageBatch),
+    Error(SpotifyApiError),
 }
 
 struct PlaylistTracksOutcome {
     generation: u64,
     playlist_uri: String,
-    result: Result<Vec<CatalogTrack>, SpotifyApiError>,
+    event: PlaylistStreamEvent,
 }
 
 struct AlbumTracksOutcome {
@@ -455,6 +465,35 @@ fn ensure_zeroconf_running(zeroconf_discovery: &mut Option<Discovery>, device_id
     }
 }
 
+/// Slice a large playback URI list into a bounded window centered around `start_index`.
+///
+/// Keeps Spirc state frames compact even when starting playback deep inside multi-thousand-track playlists.
+#[must_use]
+pub fn slice_playback_window(
+    uris: Vec<String>,
+    start_index: usize,
+    max_window: usize,
+) -> (Vec<String>, usize) {
+    let len = uris.len();
+    if len == 0 || max_window == 0 {
+        return (Vec::new(), 0);
+    }
+    let clamped_start = start_index.min(len - 1);
+    if len <= max_window {
+        return (uris, clamped_start);
+    }
+    let lead_in = max_window / 5;
+    let max_window_start = len - max_window;
+    let window_start = clamped_start.saturating_sub(lead_in).min(max_window_start);
+    let window_end = window_start + max_window;
+    let sliced = uris
+        .into_iter()
+        .skip(window_start)
+        .take(window_end - window_start)
+        .collect();
+    (sliced, clamped_start - window_start)
+}
+
 fn spawn_catalog_sync(
     client: AuthCodePkceSpotify,
     user_id: String,
@@ -462,7 +501,7 @@ fn spawn_catalog_sync(
     catalog_gen: u64,
     catalog_tx: mpsc::Sender<CatalogFetchOutcome>,
     load_cached_first: bool,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if load_cached_first {
             let cache_cl = cache.clone();
@@ -477,21 +516,42 @@ fn spawn_catalog_sync(
                         user_id: user_id.clone(),
                         snapshot: cached_snapshot,
                         from_cache: true,
+                        is_final: false,
                     })
                     .await;
             }
         }
 
-        let live_snapshot = spotify_api::fetch_catalog_snapshot(&client).await;
-        let _ = catalog_tx
+        let (mut live_snapshot, cursor) =
+            spotify_api::fetch_catalog_snapshot_initial(&client).await;
+        let has_more = cursor.has_more();
+        if catalog_tx
             .send(CatalogFetchOutcome {
                 generation: catalog_gen,
-                user_id,
-                snapshot: live_snapshot,
+                user_id: user_id.clone(),
+                snapshot: live_snapshot.clone(),
                 from_cache: false,
+                is_final: !has_more,
             })
-            .await;
-    });
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        if has_more {
+            spotify_api::complete_catalog_snapshot(&client, &mut live_snapshot, cursor).await;
+            let _ = catalog_tx
+                .send(CatalogFetchOutcome {
+                    generation: catalog_gen,
+                    user_id,
+                    snapshot: live_snapshot,
+                    from_cache: false,
+                    is_final: true,
+                })
+                .await;
+        }
+    })
 }
 
 fn spawn_engine_start(
@@ -562,9 +622,12 @@ async fn run_coordinator(
     let mut album_generation: u64 = 0;
     let mut search_generation: u64 = 0;
     let mut lyrics_generation: u64 = 0;
+    let mut active_catalog_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut active_playlist_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_search_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_lyrics_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut known_liked_uris: HashSet<String> = HashSet::new();
+    let mut known_liked_complete = false;
     let cover_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_COVER_FETCHES));
     let in_flight_covers: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let last_usage_refresh_ms = Arc::new(AtomicU64::new(0));
@@ -572,8 +635,8 @@ async fn run_coordinator(
     let (auth_tx, mut auth_rx) = mpsc::channel::<AuthTaskOutcome>(4);
     let (playback_auth_tx, mut playback_auth_rx) = mpsc::channel::<PlaybackOAuthOutcome>(4);
     let (connect_tx, mut connect_rx) = mpsc::channel::<ConnectStartOutcome>(4);
-    let (catalog_tx, mut catalog_rx) = mpsc::channel::<CatalogFetchOutcome>(4);
-    let (playlist_tx, mut playlist_rx) = mpsc::channel::<PlaylistTracksOutcome>(4);
+    let (catalog_tx, mut catalog_rx) = mpsc::channel::<CatalogFetchOutcome>(8);
+    let (playlist_tx, mut playlist_rx) = mpsc::channel::<PlaylistTracksOutcome>(32);
     let (album_tx, mut album_rx) = mpsc::channel::<AlbumTracksOutcome>(4);
     let (search_tx, mut search_rx) = mpsc::channel::<SearchTracksOutcome>(8);
     let (like_tx, mut like_rx) = mpsc::channel::<LikeUpdateOutcome>(16);
@@ -788,6 +851,12 @@ async fn run_coordinator(
                         search_generation = search_generation.wrapping_add(1);
                         lyrics_generation = lyrics_generation.wrapping_add(1);
 
+                        if let Some(handle) = active_catalog_task.take() {
+                            handle.abort();
+                        }
+                        if let Some(handle) = active_playlist_task.take() {
+                            handle.abort();
+                        }
                         if let Some(handle) = active_search_task.take() {
                             handle.abort();
                         }
@@ -818,6 +887,7 @@ async fn run_coordinator(
                         bootstrap_tracks.clear();
                         manual_queue.clear();
                         known_liked_uris.clear();
+                        known_liked_complete = false;
                         if let Ok(mut guard) = in_flight_covers.lock() {
                             guard.clear();
                         }
@@ -1018,8 +1088,10 @@ async fn run_coordinator(
                             push_status_banner(&app_weak, "No playable music tracks in selection");
                             continue;
                         }
+                        let (window_uris, window_start) =
+                            slice_playback_window(filtered, mapped_start, MAX_PLAYBACK_WINDOW);
                         if let Some(engine) = player_engine.as_ref() {
-                            if let Err(err) = engine.load_tracks(filtered, mapped_start) {
+                            if let Err(err) = engine.load_tracks(window_uris, window_start) {
                                 push_status_banner(&app_weak, format!("Playback error: {err}"));
                             }
                         } else if active_session.is_some() {
@@ -1060,16 +1132,19 @@ async fn run_coordinator(
                         let Some(session) = active_session.as_ref() else {
                             continue;
                         };
+                        if let Some(handle) = active_catalog_task.take() {
+                            handle.abort();
+                        }
                         let cat_gen = catalog_generation.fetch_add(1, Ordering::Relaxed) + 1;
                         emit_ui_update(&app_weak, &ui_updates, UiUpdate::CatalogLoading(true));
-                        spawn_catalog_sync(
+                        active_catalog_task = Some(spawn_catalog_sync(
                             session.client.clone(),
                             session.profile.user_id.clone(),
                             cache.clone(),
                             cat_gen,
                             catalog_tx.clone(),
                             false,
-                        );
+                        ));
                     }
                     CoreCommand::LoadPlaylistTracks { playlist_id, playlist_uri } => {
                         let Some(session) = active_session.as_ref() else {
@@ -1077,20 +1152,46 @@ async fn run_coordinator(
                         };
                         playlist_generation = playlist_generation.wrapping_add(1);
                         let pl_gen = playlist_generation;
+                        if let Some(handle) = active_playlist_task.take() {
+                            handle.abort();
+                        }
                         emit_ui_update(&app_weak, &ui_updates, UiUpdate::PlaylistLoading(true));
                         let client_cl = session.client.clone();
                         let liked_cl = known_liked_uris.clone();
+                        let liked_complete = known_liked_complete;
                         let tx_cl = playlist_tx.clone();
-                        tokio::spawn(async move {
-                            let res = spotify_api::fetch_playlist_tracks(&client_cl, &playlist_id, &liked_cl).await;
-                            let _ = tx_cl
-                                .send(PlaylistTracksOutcome {
-                                    generation: pl_gen,
-                                    playlist_uri,
-                                    result: res,
-                                })
-                                .await;
-                        });
+                        active_playlist_task = Some(tokio::spawn(async move {
+                            let res = spotify_api::fetch_playlist_tracks_streaming(
+                                &client_cl,
+                                &playlist_id,
+                                &liked_cl,
+                                liked_complete,
+                                |batch| {
+                                    let tx_page = tx_cl.clone();
+                                    let uri_page = playlist_uri.clone();
+                                    async move {
+                                        tx_page
+                                            .send(PlaylistTracksOutcome {
+                                                generation: pl_gen,
+                                                playlist_uri: uri_page,
+                                                event: PlaylistStreamEvent::Page(batch),
+                                            })
+                                            .await
+                                            .is_ok()
+                                    }
+                                },
+                            )
+                            .await;
+                            if let Err(err) = res {
+                                let _ = tx_cl
+                                    .send(PlaylistTracksOutcome {
+                                        generation: pl_gen,
+                                        playlist_uri,
+                                        event: PlaylistStreamEvent::Error(err),
+                                    })
+                                    .await;
+                            }
+                        }));
                     }
                     CoreCommand::LoadAlbumTracks { album } => {
                         let Some(session) = active_session.as_ref() else {
@@ -1101,9 +1202,16 @@ async fn run_coordinator(
                         let album_uri = album.uri.clone();
                         let client_cl = session.client.clone();
                         let liked_cl = known_liked_uris.clone();
+                        let liked_complete = known_liked_complete;
                         let tx_cl = album_tx.clone();
                         tokio::spawn(async move {
-                            let res = spotify_api::fetch_album_tracks(&client_cl, &album, &liked_cl).await;
+                            let res = spotify_api::fetch_album_tracks(
+                                &client_cl,
+                                &album,
+                                &liked_cl,
+                                liked_complete,
+                            )
+                            .await;
                             let _ = tx_cl
                                 .send(AlbumTracksOutcome {
                                     generation: alb_gen,
@@ -1280,6 +1388,12 @@ async fn run_coordinator(
                         }
                     }
                     CoreCommand::Shutdown => {
+                        if let Some(handle) = active_catalog_task.take() {
+                            handle.abort();
+                        }
+                        if let Some(handle) = active_playlist_task.take() {
+                            handle.abort();
+                        }
                         if let Some(handle) = active_search_task.take() {
                             handle.abort();
                         }
@@ -1335,16 +1449,19 @@ async fn run_coordinator(
                         has_loaded_track = false;
                         connect_generation = connect_generation.wrapping_add(1);
 
+                        if let Some(handle) = active_catalog_task.take() {
+                            handle.abort();
+                        }
                         let cat_gen = catalog_generation.fetch_add(1, Ordering::Relaxed) + 1;
                         emit_ui_update(&app_weak, &ui_updates, UiUpdate::CatalogLoading(true));
-                        spawn_catalog_sync(
+                        active_catalog_task = Some(spawn_catalog_sync(
                             session.client.clone(),
                             session.profile.user_id.clone(),
                             cache.clone(),
                             cat_gen,
                             catalog_tx.clone(),
                             true,
-                        );
+                        ));
 
                         active_session = Some(session);
                         push_auth_ui(
@@ -1459,13 +1576,16 @@ async fn run_coordinator(
                 if cat_outcome.from_cache {
                     if known_liked_uris.is_empty() {
                         known_liked_uris = cat_outcome.snapshot.liked_uris.clone();
+                        known_liked_complete = cat_outcome.snapshot.saved_tracks_complete;
                     }
                 } else {
                     known_liked_uris = cat_outcome.snapshot.liked_uris.clone();
+                    known_liked_complete = cat_outcome.snapshot.saved_tracks_complete;
                 }
                 bootstrap_tracks = snapshot_to_bootstrap_tracks(&cat_outcome.snapshot);
 
-                if !cat_outcome.from_cache {
+                if !cat_outcome.from_cache && cat_outcome.is_final {
+                    active_catalog_task = None;
                     emit_ui_update(&app_weak, &ui_updates, UiUpdate::CatalogLoading(false));
                     if !cat_outcome.snapshot.partial_warnings.is_empty() {
                         let first_warn = &cat_outcome.snapshot.partial_warnings[0];
@@ -1499,24 +1619,32 @@ async fn run_coordinator(
                 if pl_outcome.generation != playlist_generation {
                     continue;
                 }
-                emit_ui_update(&app_weak, &ui_updates, UiUpdate::PlaylistLoading(false));
-                match pl_outcome.result {
-                    Ok(tracks) => {
-                        for tr in &tracks {
+                match pl_outcome.event {
+                    PlaylistStreamEvent::Page(batch) => {
+                        for tr in &batch.tracks {
                             if tr.liked {
                                 known_liked_uris.insert(tr.uri.clone());
                             }
                         }
+                        if batch.is_done {
+                            active_playlist_task = None;
+                            emit_ui_update(&app_weak, &ui_updates, UiUpdate::PlaylistLoading(false));
+                        }
                         emit_ui_update(
                             &app_weak,
                             &ui_updates,
-                            UiUpdate::PlaylistTracksLoaded {
+                            UiUpdate::PlaylistTracksPage {
                                 playlist_uri: pl_outcome.playlist_uri,
-                                tracks,
+                                tracks: batch.tracks,
+                                total_items: batch.total_items as i32,
+                                reset: batch.is_first_page,
+                                is_done: batch.is_done,
                             },
                         );
                     }
-                    Err(err) => {
+                    PlaylistStreamEvent::Error(err) => {
+                        active_playlist_task = None;
+                        emit_ui_update(&app_weak, &ui_updates, UiUpdate::PlaylistLoading(false));
                         push_status_banner(&app_weak, err.user_message());
                     }
                 }
@@ -2125,5 +2253,29 @@ async fn run_coordinator(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slice_playback_window_keeps_small_lists_and_windows_large_playlists() {
+        let small: Vec<String> = (0..10).map(|i| format!("spotify:track:t{i}")).collect();
+        let (sliced, idx) = slice_playback_window(small.clone(), 7, 250);
+        assert_eq!(sliced, small);
+        assert_eq!(idx, 7);
+
+        let large: Vec<String> = (0..1000).map(|i| format!("spotify:track:t{i}")).collect();
+        let (mid_slice, mid_idx) = slice_playback_window(large.clone(), 500, 250);
+        assert_eq!(mid_slice.len(), 250);
+        assert_eq!(mid_slice[mid_idx], "spotify:track:t500");
+        assert_eq!(mid_idx, 50);
+
+        let (tail_slice, tail_idx) = slice_playback_window(large, 995, 250);
+        assert_eq!(tail_slice.len(), 250);
+        assert_eq!(tail_slice[tail_idx], "spotify:track:t995");
+        assert_eq!(tail_idx, 245);
     }
 }

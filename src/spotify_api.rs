@@ -21,6 +21,16 @@ const LIBRARY_CONTAINS_BATCH: usize = 40;
 const CATALOG_THUMB_MIN_WIDTH: u32 = 300;
 const HOME_MIN_TRACKS: usize = 5;
 const HOME_MAX_TRACKS: usize = 20;
+const PAGE_LIMIT: u32 = 50;
+const MAX_PLAYLIST_TRACK_PAGES: usize = 200;
+const MAX_SAVED_TRACK_PAGES: usize = 100;
+const MAX_SAVED_ALBUM_PAGES: usize = 20;
+const MAX_USER_PLAYLIST_PAGES: usize = 20;
+const MAX_FOLLOWED_ARTIST_PAGES: usize = 20;
+const MAX_ALBUM_TRACK_PAGES: usize = 20;
+const MAX_RATE_LIMIT_RETRIES: usize = 2;
+const MAX_RETRY_AFTER_SECS: u64 = 5;
+const FALLBACK_LIKED_CHECK_PAGES: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogTrack {
@@ -83,6 +93,34 @@ pub struct CatalogSnapshot {
     pub artists: Vec<CatalogArtist>,
     pub liked_uris: HashSet<String>,
     pub partial_warnings: Vec<String>,
+    #[serde(default)]
+    pub saved_tracks_complete: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CatalogPaginationCursor {
+    pub saved_tracks_next_offset: Option<u32>,
+    pub saved_albums_next_offset: Option<u32>,
+    pub playlists_next_offset: Option<u32>,
+    pub artists_next_after: Option<String>,
+}
+
+impl CatalogPaginationCursor {
+    #[must_use]
+    pub fn has_more(&self) -> bool {
+        self.saved_tracks_next_offset.is_some()
+            || self.saved_albums_next_offset.is_some()
+            || self.playlists_next_offset.is_some()
+            || self.artists_next_after.is_some()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaylistPageBatch {
+    pub tracks: Vec<CatalogTrack>,
+    pub total_items: u32,
+    pub is_first_page: bool,
+    pub is_done: bool,
 }
 
 #[derive(Debug, Error)]
@@ -127,24 +165,106 @@ impl SpotifyApiError {
     }
 }
 
-async fn classify_api_error(err: ClientError) -> SpotifyApiError {
+async fn classify_api_error_with_retry(err: ClientError) -> (SpotifyApiError, Option<u64>) {
     match err {
         ClientError::Http(http_err) => match *http_err {
             HttpError::StatusCode(resp) => {
                 let status = resp.status().as_u16();
+                let retry_after = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|secs| secs.clamp(1, MAX_RETRY_AFTER_SECS));
                 let body = resp.text().await.unwrap_or_default();
-                match status {
+                let api_err = match status {
                     401 => SpotifyApiError::Unauthorized,
                     403 => SpotifyApiError::Forbidden(body),
                     429 => SpotifyApiError::RateLimited,
                     _ => SpotifyApiError::Api(format!("HTTP {status}: {body}")),
-                }
+                };
+                (api_err, retry_after)
             }
-            HttpError::Client(req_err) => SpotifyApiError::Network(req_err.to_string()),
+            HttpError::Client(req_err) => (SpotifyApiError::Network(req_err.to_string()), None),
         },
-        ClientError::InvalidToken => SpotifyApiError::Unauthorized,
-        other => SpotifyApiError::Api(other.to_string()),
+        ClientError::InvalidToken => (SpotifyApiError::Unauthorized, None),
+        other => (SpotifyApiError::Api(other.to_string()), None),
     }
+}
+
+async fn classify_api_error(err: ClientError) -> SpotifyApiError {
+    classify_api_error_with_retry(err).await.0
+}
+
+async fn call_with_rate_limit_retry<T, F, Fut>(mut make_req: F) -> Result<T, SpotifyApiError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, ClientError>>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match make_req().await {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                let (api_err, retry_after) = classify_api_error_with_retry(err).await;
+                if matches!(api_err, SpotifyApiError::RateLimited)
+                    && attempt < MAX_RATE_LIMIT_RETRIES
+                {
+                    let wait_secs = retry_after.unwrap_or((attempt as u64 + 1).min(MAX_RETRY_AFTER_SECS));
+                    attempt += 1;
+                    tracing::debug!(attempt, wait_secs, "Spotify Web API rate-limited; backing off");
+                    tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+                    continue;
+                }
+                return Err(api_err);
+            }
+        }
+    }
+}
+
+/// Compute the next strictly advancing offset from a Spotify `Page`, guarding against null-item gaps and loops.
+#[must_use]
+pub fn next_offset_from_page(
+    current_offset: u32,
+    page_offset: u32,
+    page_limit: u32,
+    items_len: usize,
+    total: u32,
+    next_url: Option<&str>,
+) -> Option<u32> {
+    let next_raw = next_url.map(str::trim).filter(|s| !s.is_empty())?;
+
+    if let Ok(parsed) = Url::parse(next_raw)
+        && let Some((_, val)) = parsed.query_pairs().find(|(k, _)| k == "offset")
+        && let Ok(parsed_offset) = val.parse::<u32>()
+    {
+        return (parsed_offset > current_offset).then_some(parsed_offset);
+    }
+
+    let step = page_limit.max(items_len.min(u32::MAX as usize) as u32);
+    if step == 0 {
+        return None;
+    }
+    let candidate = page_offset.max(current_offset).saturating_add(step);
+    if total > 0 && candidate >= total {
+        return None;
+    }
+    (candidate > current_offset).then_some(candidate)
+}
+
+/// Compute the next strictly advancing cursor for cursor-based endpoints such as followed artists.
+#[must_use]
+pub fn next_cursor_from_page<'a>(
+    current_after: Option<&str>,
+    next_url: Option<&str>,
+    next_cursor: Option<&'a str>,
+) -> Option<&'a str> {
+    next_url.map(str::trim).filter(|s| !s.is_empty())?;
+    let candidate = next_cursor.map(str::trim).filter(|s| !s.is_empty())?;
+    if current_after == Some(candidate) {
+        return None;
+    }
+    Some(candidate)
 }
 
 /// Extract a 4-digit release year from a Spotify `release_date` string (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`).
@@ -684,8 +804,12 @@ async fn fetch_top_tracks_with_fallback(
     }
 }
 
-/// Fetch Home, Saved Tracks, Saved Albums, Playlists, and Followed Artists concurrently.
-pub async fn fetch_catalog_snapshot(client: &AuthCodePkceSpotify) -> CatalogSnapshot {
+/// Fetch page 1 of Home, Saved Tracks, Saved Albums, Playlists, and Followed Artists concurrently.
+///
+/// Returns the immediate first-paint snapshot along with cursors to finish full pagination in the background.
+pub async fn fetch_catalog_snapshot_initial(
+    client: &AuthCodePkceSpotify,
+) -> (CatalogSnapshot, CatalogPaginationCursor) {
     // Refresh token once upfront so parallel requests share a fresh bearer token.
     if let Err(err) = client.auto_reauth().await {
         tracing::debug!(error = %err, "pre-catalog auto_reauth returned error; continuing with endpoint checks");
@@ -694,17 +818,28 @@ pub async fn fetch_catalog_snapshot(client: &AuthCodePkceSpotify) -> CatalogSnap
     let (recent_res, top_res, saved_tracks_res, saved_albums_res, playlists_res, artists_res) = tokio::join!(
         client.current_user_recently_played(Some(20), None),
         fetch_top_tracks_with_fallback(client),
-        client.current_user_saved_tracks_manual(None, Some(50), Some(0)),
-        client.current_user_saved_albums_manual(None, Some(20), Some(0)),
-        client.current_user_playlists_manual(Some(30), Some(0)),
-        client.current_user_followed_artists(None, Some(30)),
+        client.current_user_saved_tracks_manual(None, Some(PAGE_LIMIT), Some(0)),
+        client.current_user_saved_albums_manual(None, Some(PAGE_LIMIT), Some(0)),
+        client.current_user_playlists_manual(Some(PAGE_LIMIT), Some(0)),
+        client.current_user_followed_artists(None, Some(PAGE_LIMIT)),
     );
 
     let mut snapshot = CatalogSnapshot::default();
-
+    let mut cursor = CatalogPaginationCursor::default();
     let mut liked_uris = HashSet::new();
+
     match saved_tracks_res {
         Ok(page) => {
+            cursor.saved_tracks_next_offset = next_offset_from_page(
+                0,
+                page.offset,
+                page.limit,
+                page.items.len(),
+                page.total,
+                page.next.as_deref(),
+            );
+            snapshot.saved_tracks_complete = cursor.saved_tracks_next_offset.is_none();
+            snapshot.saved_tracks.reserve(page.items.len());
             for saved in page.items {
                 if let Some(mut tr) =
                     map_full_track(saved.track, "Library", &liked_uris, false, false)
@@ -752,10 +887,24 @@ pub async fn fetch_catalog_snapshot(client: &AuthCodePkceSpotify) -> CatalogSnap
     };
 
     snapshot.home_tracks = merge_home_tracks(recent_tracks, top_tracks, &snapshot.saved_tracks);
-    apply_liked_checks(client, &mut snapshot.home_tracks, &mut liked_uris).await;
+    if !snapshot.saved_tracks_complete {
+        apply_liked_checks(client, &mut snapshot.home_tracks, &mut liked_uris).await;
+    } else {
+        for tr in &mut snapshot.home_tracks {
+            tr.liked = liked_uris.contains(&tr.uri);
+        }
+    }
 
     match saved_albums_res {
         Ok(page) => {
+            cursor.saved_albums_next_offset = next_offset_from_page(
+                0,
+                page.offset,
+                page.limit,
+                page.items.len(),
+                page.total,
+                page.next.as_deref(),
+            );
             snapshot.saved_albums = page
                 .items
                 .into_iter()
@@ -773,6 +922,14 @@ pub async fn fetch_catalog_snapshot(client: &AuthCodePkceSpotify) -> CatalogSnap
 
     match playlists_res {
         Ok(page) => {
+            cursor.playlists_next_offset = next_offset_from_page(
+                0,
+                page.offset,
+                page.limit,
+                page.items.len(),
+                page.total,
+                page.next.as_deref(),
+            );
             snapshot.playlists = page.items.into_iter().map(map_playlist).collect();
         }
         Err(err) => {
@@ -786,6 +943,12 @@ pub async fn fetch_catalog_snapshot(client: &AuthCodePkceSpotify) -> CatalogSnap
 
     match artists_res {
         Ok(page) => {
+            let next_after = page
+                .cursors
+                .as_ref()
+                .and_then(|c| c.after.as_deref());
+            cursor.artists_next_after =
+                next_cursor_from_page(None, page.next.as_deref(), next_after).map(ToOwned::to_owned);
             snapshot.artists = page.items.into_iter().map(map_artist).collect();
         }
         Err(err) => {
@@ -798,56 +961,389 @@ pub async fn fetch_catalog_snapshot(client: &AuthCodePkceSpotify) -> CatalogSnap
     }
 
     snapshot.liked_uris = liked_uris;
-    snapshot
+    (snapshot, cursor)
 }
 
-/// Fetch music tracks for a specific playlist via `GET /v1/playlists/{id}/items`.
-pub async fn fetch_playlist_tracks(
+async fn fetch_remaining_saved_tracks(
+    client: &AuthCodePkceSpotify,
+    start_offset: Option<u32>,
+) -> (Vec<CatalogTrack>, bool, Option<String>) {
+    let Some(mut offset) = start_offset else {
+        return (Vec::new(), true, None);
+    };
+    let mut extra = Vec::new();
+    let empty = HashSet::new();
+    let mut pages_fetched = 1usize;
+
+    loop {
+        if pages_fetched >= MAX_SAVED_TRACK_PAGES {
+            return (extra, false, None);
+        }
+        let res = call_with_rate_limit_retry(|| {
+            client.current_user_saved_tracks_manual(None, Some(PAGE_LIMIT), Some(offset))
+        })
+        .await;
+        match res {
+            Ok(page) => {
+                let next = next_offset_from_page(
+                    offset,
+                    page.offset,
+                    page.limit,
+                    page.items.len(),
+                    page.total,
+                    page.next.as_deref(),
+                );
+                for saved in page.items {
+                    if let Some(mut tr) =
+                        map_full_track(saved.track, "Library", &empty, false, false)
+                    {
+                        tr.liked = true;
+                        extra.push(tr);
+                    }
+                }
+                pages_fetched += 1;
+                match next {
+                    Some(next_off) => offset = next_off,
+                    None => return (extra, true, None),
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, offset, "stopped paginating saved tracks early");
+                return (
+                    extra,
+                    false,
+                    Some(format!("Saved tracks: {}", err.user_message())),
+                );
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn fetch_remaining_saved_albums(
+    client: &AuthCodePkceSpotify,
+    start_offset: Option<u32>,
+    liked_uris: &HashSet<String>,
+) -> (Vec<CatalogAlbum>, Option<String>) {
+    let Some(mut offset) = start_offset else {
+        return (Vec::new(), None);
+    };
+    let mut extra = Vec::new();
+    let mut pages_fetched = 1usize;
+
+    loop {
+        if pages_fetched >= MAX_SAVED_ALBUM_PAGES {
+            return (extra, None);
+        }
+        let res = call_with_rate_limit_retry(|| {
+            client.current_user_saved_albums_manual(None, Some(PAGE_LIMIT), Some(offset))
+        })
+        .await;
+        match res {
+            Ok(page) => {
+                let next = next_offset_from_page(
+                    offset,
+                    page.offset,
+                    page.limit,
+                    page.items.len(),
+                    page.total,
+                    page.next.as_deref(),
+                );
+                extra.extend(
+                    page.items
+                        .into_iter()
+                        .map(|alb| map_saved_album(alb, liked_uris)),
+                );
+                pages_fetched += 1;
+                match next {
+                    Some(next_off) => offset = next_off,
+                    None => return (extra, None),
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, offset, "stopped paginating saved albums early");
+                return (extra, Some(format!("Saved albums: {}", err.user_message())));
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn fetch_remaining_playlists(
+    client: &AuthCodePkceSpotify,
+    start_offset: Option<u32>,
+) -> (Vec<CatalogPlaylist>, Option<String>) {
+    let Some(mut offset) = start_offset else {
+        return (Vec::new(), None);
+    };
+    let mut extra = Vec::new();
+    let mut pages_fetched = 1usize;
+
+    loop {
+        if pages_fetched >= MAX_USER_PLAYLIST_PAGES {
+            return (extra, None);
+        }
+        let res = call_with_rate_limit_retry(|| {
+            client.current_user_playlists_manual(Some(PAGE_LIMIT), Some(offset))
+        })
+        .await;
+        match res {
+            Ok(page) => {
+                let next = next_offset_from_page(
+                    offset,
+                    page.offset,
+                    page.limit,
+                    page.items.len(),
+                    page.total,
+                    page.next.as_deref(),
+                );
+                extra.extend(page.items.into_iter().map(map_playlist));
+                pages_fetched += 1;
+                match next {
+                    Some(next_off) => offset = next_off,
+                    None => return (extra, None),
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, offset, "stopped paginating playlists early");
+                return (extra, Some(format!("Playlists: {}", err.user_message())));
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn fetch_remaining_followed_artists(
+    client: &AuthCodePkceSpotify,
+    start_after: Option<String>,
+) -> (Vec<CatalogArtist>, Option<String>) {
+    let Some(mut after) = start_after else {
+        return (Vec::new(), None);
+    };
+    let mut extra = Vec::new();
+    let mut pages_fetched = 1usize;
+
+    loop {
+        if pages_fetched >= MAX_FOLLOWED_ARTIST_PAGES {
+            return (extra, None);
+        }
+        let after_ref = after.clone();
+        let res = call_with_rate_limit_retry(|| {
+            client.current_user_followed_artists(Some(after_ref.as_str()), Some(PAGE_LIMIT))
+        })
+        .await;
+        match res {
+            Ok(page) => {
+                let next_after = page
+                    .cursors
+                    .as_ref()
+                    .and_then(|c| c.after.as_deref());
+                let next = next_cursor_from_page(
+                    Some(after.as_str()),
+                    page.next.as_deref(),
+                    next_after,
+                )
+                .map(ToOwned::to_owned);
+                extra.extend(page.items.into_iter().map(map_artist));
+                pages_fetched += 1;
+                match next {
+                    Some(cursor_id) => after = cursor_id,
+                    None => return (extra, None),
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "stopped paginating followed artists early");
+                return (
+                    extra,
+                    Some(format!("Followed artists: {}", err.user_message())),
+                );
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Complete remaining catalog pages beyond the initial 50-item first paint.
+pub async fn complete_catalog_snapshot(
+    client: &AuthCodePkceSpotify,
+    snapshot: &mut CatalogSnapshot,
+    cursor: CatalogPaginationCursor,
+) {
+    if !cursor.has_more() {
+        return;
+    }
+
+    let initial_liked = snapshot.liked_uris.clone();
+    let (
+        (more_saved_tracks, tracks_complete, tracks_warn),
+        (more_albums, albums_warn),
+        (more_playlists, playlists_warn),
+        (more_artists, artists_warn),
+    ) = tokio::join!(
+        fetch_remaining_saved_tracks(client, cursor.saved_tracks_next_offset),
+        fetch_remaining_saved_albums(client, cursor.saved_albums_next_offset, &initial_liked),
+        fetch_remaining_playlists(client, cursor.playlists_next_offset),
+        fetch_remaining_followed_artists(client, cursor.artists_next_after),
+    );
+
+    if cursor.saved_tracks_next_offset.is_some() {
+        snapshot.saved_tracks_complete = tracks_complete;
+        let mut seen: HashSet<String> = snapshot.saved_tracks.iter().map(|t| t.uri.clone()).collect();
+        for tr in more_saved_tracks {
+            snapshot.liked_uris.insert(tr.uri.clone());
+            if seen.insert(tr.uri.clone()) {
+                snapshot.saved_tracks.push(tr);
+            }
+        }
+    }
+
+    if !more_albums.is_empty() {
+        let mut seen: HashSet<String> = snapshot.saved_albums.iter().map(|a| a.uri.clone()).collect();
+        for alb in more_albums {
+            if seen.insert(alb.uri.clone()) {
+                snapshot.saved_albums.push(alb);
+            }
+        }
+    }
+
+    if !more_playlists.is_empty() {
+        let mut seen: HashSet<String> = snapshot.playlists.iter().map(|p| p.uri.clone()).collect();
+        for pl in more_playlists {
+            if seen.insert(pl.uri.clone()) {
+                snapshot.playlists.push(pl);
+            }
+        }
+    }
+
+    if !more_artists.is_empty() {
+        let mut seen: HashSet<String> = snapshot.artists.iter().map(|a| a.uri.clone()).collect();
+        for art in more_artists {
+            if seen.insert(art.uri.clone()) {
+                snapshot.artists.push(art);
+            }
+        }
+    }
+
+    // Re-sync liked flags across Home and Saved Albums with the expanded liked set.
+    for tr in &mut snapshot.home_tracks {
+        tr.liked = snapshot.liked_uris.contains(&tr.uri);
+    }
+    for alb in &mut snapshot.saved_albums {
+        for tr in &mut alb.tracks {
+            tr.liked = snapshot.liked_uris.contains(&tr.uri);
+        }
+    }
+
+    for warn in [tracks_warn, albums_warn, playlists_warn, artists_warn]
+        .into_iter()
+        .flatten()
+    {
+        snapshot.partial_warnings.push(warn);
+    }
+}
+
+/// Stream all music tracks for a playlist page-by-page via `GET /v1/playlists/{id}/items`.
+///
+/// Awaits `on_page` after each 50-item page; return `false` from `on_page` to stop early.
+pub async fn fetch_playlist_tracks_streaming<F, Fut>(
     client: &AuthCodePkceSpotify,
     playlist_id: &str,
     known_liked: &HashSet<String>,
-) -> Result<Vec<CatalogTrack>, SpotifyApiError> {
+    liked_set_complete: bool,
+    mut on_page: F,
+) -> Result<(), SpotifyApiError>
+where
+    F: FnMut(PlaylistPageBatch) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     let pid = PlaylistId::from_id(playlist_id)
-        .map_err(|e| SpotifyApiError::InvalidId(format!("{playlist_id}: {e}")))?;
-    let page = match client
-        .playlist_items_manual(pid, None, None, Some(50), Some(0))
-        .await
-    {
-        Ok(page) => page,
-        Err(err) => return Err(classify_api_error(err).await),
-    };
+        .map_err(|e| SpotifyApiError::InvalidId(format!("{playlist_id}: {e}")))?
+        .into_static();
 
     let mut liked_cache = known_liked.clone();
-    let mut tracks = extract_music_tracks_from_playlist_items(page.items, &liked_cache);
-    apply_liked_checks(client, &mut tracks, &mut liked_cache).await;
-    Ok(tracks)
+    let mut offset = 0u32;
+
+    for page_idx in 0..MAX_PLAYLIST_TRACK_PAGES {
+        let page = call_with_rate_limit_retry(|| {
+            client.playlist_items_manual(pid.as_ref(), None, None, Some(PAGE_LIMIT), Some(offset))
+        })
+        .await?;
+
+        let next = next_offset_from_page(
+            offset,
+            page.offset,
+            page.limit,
+            page.items.len(),
+            page.total,
+            page.next.as_deref(),
+        );
+        let is_done = next.is_none() || page_idx + 1 >= MAX_PLAYLIST_TRACK_PAGES;
+
+        let mut tracks = extract_music_tracks_from_playlist_items(page.items, &liked_cache);
+        // Skip extra `library_contains` requests when the user's liked set is already complete,
+        // and bound fallback checks to early pages to avoid rate-limiting huge playlists.
+        if !liked_set_complete && page_idx < FALLBACK_LIKED_CHECK_PAGES {
+            apply_liked_checks(client, &mut tracks, &mut liked_cache).await;
+        }
+
+        let keep_going = on_page(PlaylistPageBatch {
+            tracks,
+            total_items: page.total,
+            is_first_page: page_idx == 0,
+            is_done,
+        })
+        .await;
+        if !keep_going || is_done {
+            break;
+        }
+
+        let Some(next_off) = next else {
+            break;
+        };
+        offset = next_off;
+        tokio::task::yield_now().await;
+    }
+
+    Ok(())
 }
 
-/// Fetch all tracks for a saved album via `GET /v1/albums/{id}/tracks`.
+/// Fetch all tracks for a saved album across all pages via `GET /v1/albums/{id}/tracks`.
 pub async fn fetch_album_tracks(
     client: &AuthCodePkceSpotify,
     album: &CatalogAlbum,
     known_liked: &HashSet<String>,
+    liked_set_complete: bool,
 ) -> Result<Vec<CatalogTrack>, SpotifyApiError> {
     let aid = AlbumId::from_id(album.id.as_str())
-        .map_err(|e| SpotifyApiError::InvalidId(format!("{}: {e}", album.id)))?;
-    let page = match client.album_track_manual(aid, None, Some(50), Some(0)).await {
-        Ok(page) => page,
-        Err(err) => return Err(classify_api_error(err).await),
-    };
+        .map_err(|e| SpotifyApiError::InvalidId(format!("{}: {e}", album.id)))?
+        .into_static();
 
     let parsed_year = parse_release_year(Some(&album.release_year));
     let stub_album = SimplifiedAlbum {
-        id: AlbumId::from_id(album.id.as_str()).ok().map(|id| id.into_static()),
+        id: Some(aid.clone()),
         name: album.name.clone(),
         ..Default::default()
     };
 
     let mut liked_cache = known_liked.clone();
-    let mut tracks: Vec<CatalogTrack> = page
-        .items
-        .into_iter()
-        .filter_map(|tr| {
+    let mut tracks: Vec<CatalogTrack> = Vec::new();
+    let mut offset = 0u32;
+
+    for page_idx in 0..MAX_ALBUM_TRACK_PAGES {
+        let page = call_with_rate_limit_retry(|| {
+            client.album_track_manual(aid.as_ref(), None, Some(PAGE_LIMIT), Some(offset))
+        })
+        .await?;
+
+        let next = next_offset_from_page(
+            offset,
+            page.offset,
+            page.limit,
+            page.items.len(),
+            page.total,
+            page.next.as_deref(),
+        );
+        tracks.extend(page.items.into_iter().filter_map(|tr| {
             map_simplified_track_for_album(
                 tr,
                 &stub_album,
@@ -855,9 +1351,21 @@ pub async fn fetch_album_tracks(
                 parsed_year,
                 &liked_cache,
             )
-        })
-        .collect();
-    apply_liked_checks(client, &mut tracks, &mut liked_cache).await;
+        }));
+
+        if page_idx + 1 >= MAX_ALBUM_TRACK_PAGES {
+            break;
+        }
+        match next {
+            Some(next_off) => offset = next_off,
+            None => break,
+        }
+        tokio::task::yield_now().await;
+    }
+
+    if !liked_set_complete {
+        apply_liked_checks(client, &mut tracks, &mut liked_cache).await;
+    }
     Ok(tracks)
 }
 
@@ -1186,5 +1694,97 @@ mod tests {
         assert_eq!(extracted[0].title, "Music Only Track");
         assert!(extracted[0].liked);
         assert_eq!(extracted[0].release_year, Some(2023));
+    }
+
+    #[test]
+    fn next_offset_from_page_handles_next_url_null_gaps_and_loop_guards() {
+        assert_eq!(
+            next_offset_from_page(
+                0,
+                0,
+                50,
+                48, // 2 null items skipped by serde
+                137,
+                Some("https://api.spotify.com/v1/playlists/abc/items?offset=50&limit=50"),
+            ),
+            Some(50)
+        );
+        // All 50 items null -> items_len is 0, but `next` advances offset to 100.
+        assert_eq!(
+            next_offset_from_page(
+                50,
+                50,
+                50,
+                0,
+                137,
+                Some("https://api.spotify.com/v1/playlists/abc/items?offset=100&limit=50"),
+            ),
+            Some(100)
+        );
+        // No next URL -> terminal page.
+        assert_eq!(next_offset_from_page(100, 100, 50, 37, 137, None), None);
+        // Guard against non-advancing next offset (prevents infinite loops).
+        assert_eq!(
+            next_offset_from_page(
+                50,
+                50,
+                50,
+                50,
+                200,
+                Some("https://api.spotify.com/v1/playlists/abc/items?offset=50&limit=50"),
+            ),
+            None
+        );
+        // Fallback when next URL omits explicit offset query param.
+        assert_eq!(
+            next_offset_from_page(0, 0, 50, 50, 120, Some("https://api.spotify.com/next")),
+            Some(50)
+        );
+        assert_eq!(
+            next_offset_from_page(100, 100, 50, 20, 120, Some("https://api.spotify.com/next")),
+            None
+        );
+    }
+
+    #[test]
+    fn next_cursor_from_page_advances_and_guards_duplicate_cursor() {
+        assert_eq!(
+            next_cursor_from_page(
+                None,
+                Some("https://api.spotify.com/v1/me/following?type=artist&after=art50"),
+                Some("art50"),
+            ),
+            Some("art50")
+        );
+        assert_eq!(
+            next_cursor_from_page(
+                Some("art50"),
+                Some("https://api.spotify.com/v1/me/following?type=artist&after=art50"),
+                Some("art50"),
+            ),
+            None
+        );
+        assert_eq!(next_cursor_from_page(Some("art50"), None, Some("art99")), None);
+        assert_eq!(
+            next_cursor_from_page(Some("art50"), Some("https://api.spotify.com/next"), Some("   ")),
+            None
+        );
+    }
+
+    #[test]
+    fn catalog_snapshot_deserializes_legacy_cache_without_saved_tracks_complete() {
+        let legacy_json = serde_json::json!({
+            "home_tracks": [],
+            "saved_tracks": [],
+            "saved_albums": [],
+            "playlists": [],
+            "artists": [],
+            "liked_uris": [],
+            "partial_warnings": []
+        })
+        .to_string();
+        let parsed: CatalogSnapshot =
+            serde_json::from_str(&legacy_json).expect("legacy catalog snapshot should parse");
+        assert!(!parsed.saved_tracks_complete);
     }
 }

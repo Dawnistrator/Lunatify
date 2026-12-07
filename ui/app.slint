@@ -7,6 +7,7 @@ import "../assets/fonts/JetBrainsMono-Medium.ttf";
 import "../assets/fonts/JetBrainsMono-SemiBold.ttf";
 import "../assets/fonts/JetBrainsMono-Bold.ttf";
 
+import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { TrackItem, PlaylistItem, AlbumItem, LyricLine, ArtistItem } from "types.slint";
 import {
@@ -118,6 +119,8 @@ export component AppWindow inherits Window {
     in-out property <string> active-playlist-name: "Playlist View";
     in-out property <string> active-playlist-uri: "";
     in-out property <string> active-playlist-url: "";
+    in-out property <int> active-playlist-total-tracks: 0;
+    in-out property <length> track-table-content-y: 0px;
     in-out property <bool> catalog-loading: false;
     in-out property <bool> playlist-loading: false;
     in-out property <bool> search-loading: false;
@@ -168,6 +171,8 @@ export component AppWindow inherits Window {
     callback set-cache-limit(int);
     callback clear-cache;
     callback select-playlist(int);
+    callback track-list-scrolled(int, int);
+    callback playlist-list-scrolled(int, int);
     callback sidebar-layout-changed(int, bool);
     callback right-drawer-width-changed(int);
     callback dispatch-core-updates;
@@ -690,17 +695,28 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        // Playlists List (scrollable — full rows when expanded, album-art-only rail when collapsed)
-                        if root.playlists-expanded : Flickable {
+                        // Playlists List (virtualized — full rows when expanded, album-art-only rail when collapsed)
+                        if root.playlists-expanded : sidebar-playlists-list := ListView {
                             vertical-stretch: 1;
-                            content-height: root.playlists.length * (root.sidebar-collapsed ? 52px : 44px);
+                            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
 
-                            VerticalLayout {
-                                alignment: start;
-                                spacing: 6px;
-                                padding-left: root.sidebar-collapsed ? 0px : 4px;
+                            scrolled => {
+                                root.playlist-list-scrolled(
+                                    Math.max(0, Math.floor(-self.content-y / (root.sidebar-collapsed ? 52px : 44px))),
+                                    Math.max(12, Math.ceil(self.visible-height / (root.sidebar-collapsed ? 52px : 44px)))
+                                );
+                            }
 
-                                for pl in root.playlists : Rectangle {
+                            for pl in root.playlists : Rectangle {
+                                height: root.sidebar-collapsed ? 52px : 44px;
+                                background: transparent;
+
+                                Rectangle {
+                                    property <length> left-pad: root.sidebar-collapsed ? 0px : 4px;
+                                    property <length> right-pad: (root.playlists.length * (root.sidebar-collapsed ? 52px : 44px) > sidebar-playlists-list.visible-height) ? 10px : 0px;
+                                    x: self.left-pad;
+                                    y: 0px;
+                                    width: Math.max(0px, parent.width - self.left-pad - self.right-pad);
                                     height: root.sidebar-collapsed ? 46px : 38px;
                                     border-radius: Theme.radius-sm;
                                     border-width: 1px;
@@ -1761,7 +1777,11 @@ export component AppWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: 8px;
                                     Text {
-                                        text: root.catalog-loading ? "Syncing..." : (root.library-tab == 1 ? (root.saved-albums.length + " albums") : (root.visible-tracks.length + " tracks"));
+                                        text: root.catalog-loading
+                                            ? (root.library-tab == 1
+                                                ? (root.saved-albums.length > 0 ? (root.saved-albums.length + " albums • Syncing...") : "Syncing...")
+                                                : (root.visible-tracks.length > 0 ? (root.visible-tracks.length + " tracks • Syncing...") : "Syncing..."))
+                                            : (root.library-tab == 1 ? (root.saved-albums.length + " albums") : (root.visible-tracks.length + " tracks"));
                                         color: Theme.fg-muted;
                                         font-size: 12px;
                                         vertical-alignment: center;
@@ -1884,7 +1904,13 @@ export component AppWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: 8px;
                                     Text {
-                                        text: root.playlist-loading ? "Loading..." : (root.visible-tracks.length + " tracks");
+                                        text: root.playlist-loading
+                                            ? (root.visible-tracks.length > 0
+                                                ? (root.active-playlist-total-tracks > root.visible-tracks.length
+                                                    ? (root.visible-tracks.length + " / " + root.active-playlist-total-tracks + " tracks • Loading...")
+                                                    : (root.visible-tracks.length + " tracks • Loading..."))
+                                                : "Loading...")
+                                            : (root.visible-tracks.length + " tracks");
                                         color: Theme.fg-muted;
                                         font-size: 12px;
                                         vertical-alignment: center;
@@ -2014,21 +2040,34 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            // Track Table List (Saved Tracks / Album Tracks / Playlist Tracks)
-                            if !(root.active-nav == 1 && root.library-tab == 1 && root.active-album-uri == "") && root.visible-tracks.length > 0 : Flickable {
+                            // Track Table List (virtualized — Saved Tracks / Album Tracks / Playlist Tracks)
+                            if !(root.active-nav == 1 && root.library-tab == 1 && root.active-album-uri == "") && root.visible-tracks.length > 0 : track-table-list := ListView {
                                 vertical-stretch: 1;
-                                content-height: root.visible-tracks.length * 58px;
+                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                content-y <=> root.track-table-content-y;
 
-                                VerticalLayout {
-                                    alignment: start;
-                                    spacing: 6px;
-                                    for tr[idx] in root.visible-tracks : Rectangle {
-                                        property <bool> is-current: (tr.uri != "" && tr.uri == root.current-track.uri) || (tr.uri == "" && tr.id == root.current-track.id);
+                                scrolled => {
+                                    root.track-list-scrolled(
+                                        Math.max(0, Math.floor(-self.content-y / 58px)),
+                                        Math.max(12, Math.ceil(self.visible-height / 58px))
+                                    );
+                                }
+
+                                for tr[idx] in root.visible-tracks : Rectangle {
+                                    property <bool> is-current: (tr.uri != "" && tr.uri == root.current-track.uri) || (tr.uri == "" && tr.id == root.current-track.id);
+                                    height: 58px;
+                                    background: transparent;
+
+                                    Rectangle {
+                                        property <length> right-pad: (root.visible-tracks.length * 58px > track-table-list.visible-height) ? 12px : 0px;
+                                        x: 0px;
+                                        y: 0px;
+                                        width: Math.max(0px, parent.width - self.right-pad);
                                         height: 52px;
                                         border-radius: Theme.radius-sm;
                                         border-width: 1px;
-                                        border-color: (self.is-current || table-row-touch.has-hover) ? Theme.border : Theme.border-subtle;
-                                        background: self.is-current ? Theme.surface-elevated : (table-row-touch.has-hover ? Theme.hover-bg : Theme.surface);
+                                        border-color: (parent.is-current || table-row-touch.has-hover) ? Theme.border : Theme.border-subtle;
+                                        background: parent.is-current ? Theme.surface-elevated : (table-row-touch.has-hover ? Theme.hover-bg : Theme.surface);
                                         animate background, border-color { duration: 130ms; easing: ease-out; }
 
                                         table-row-touch := TouchArea {
@@ -2041,7 +2080,7 @@ export component AppWindow inherits Window {
                                             spacing: 10px;
 
                                             Text {
-                                                width: 22px;
+                                                width: 34px;
                                                 text: idx + 1;
                                                 color: Theme.fg-muted;
                                                 font-size: 11px;

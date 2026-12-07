@@ -20,8 +20,8 @@ use std::time::Duration;
 use slint::winit_030::winit::window::ResizeDirection;
 use slint::winit_030::WinitWindowAccessor;
 use slint::{
-    CloseRequestResponse, ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString,
-    Timer, TimerMode, VecModel,
+    CloseRequestResponse, ComponentHandle, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer,
+    SharedString, Timer, TimerMode, VecModel,
 };
 
 use crate::cache::CacheManager;
@@ -44,7 +44,9 @@ const PREVIEW_FILTER_CHIPS: [&str; 6] =
     ["All", "Late Night", "Synthwave", "Indie", "Chill", "Liked"];
 const SEARCH_DEBOUNCE_MS: u64 = 250;
 const COVER_REPAINT_COALESCE_MS: u64 = 32;
-const MAX_RAM_COVER_CACHE: usize = 240;
+const MAX_RAM_COVER_CACHE: usize = 400;
+const COVER_WINDOW_BEFORE: usize = 12;
+const COVER_WINDOW_AFTER: usize = 36;
 
 struct DesktopBridges {
     smtc: SmtcBridge,
@@ -86,6 +88,7 @@ struct AppState {
     saved_albums: Vec<CatalogAlbum>,
     live_playlists: Vec<CatalogPlaylist>,
     playlist_tracks_cache: HashMap<String, Vec<CatalogTrack>>,
+    playlist_tracks_complete: HashSet<String>,
     live_artists: Vec<CatalogArtist>,
     search_results: Vec<CatalogTrack>,
     liked_uris: HashSet<String>,
@@ -98,6 +101,14 @@ struct AppState {
     track_by_id: HashMap<i32, CatalogTrack>,
     cover_images: HashMap<String, slint::Image>,
     requested_cover_urls: HashSet<String>,
+    pending_cover_repaint_urls: HashSet<String>,
+    visible_tracks_model: Rc<VecModel<TrackItem>>,
+    visible_track_cover_urls: Vec<Option<String>>,
+    playlists_model: Rc<VecModel<PlaylistItem>>,
+    track_list_first_visible: usize,
+    track_list_visible_count: usize,
+    playlist_list_first_visible: usize,
+    playlist_list_visible_count: usize,
     active_live_uri: String,
     active_live_cover_url: Option<String>,
 
@@ -214,6 +225,7 @@ impl AppState {
         self.saved_albums.clear();
         self.live_playlists.clear();
         self.playlist_tracks_cache.clear();
+        self.playlist_tracks_complete.clear();
         self.live_artists.clear();
         self.search_results.clear();
         self.liked_uris.clear();
@@ -222,6 +234,10 @@ impl AppState {
         self.track_by_id.clear();
         self.cover_images.clear();
         self.requested_cover_urls.clear();
+        self.pending_cover_repaint_urls.clear();
+        self.visible_track_cover_urls.clear();
+        self.track_list_first_visible = 0;
+        self.playlist_list_first_visible = 0;
         self.active_album_uri.clear();
         self.active_live_uri.clear();
         self.active_live_cover_url = None;
@@ -281,7 +297,20 @@ impl AppState {
         }
     }
 
-    fn collect_missing_covers(&mut self) -> Vec<String> {
+    fn visible_window(len: usize, first: usize, visible: usize) -> std::ops::Range<usize> {
+        if len == 0 {
+            return 0..0;
+        }
+        let clamped_first = first.min(len.saturating_sub(1));
+        let start = clamped_first.saturating_sub(COVER_WINDOW_BEFORE);
+        let end = clamped_first
+            .saturating_add(visible.max(12))
+            .saturating_add(COVER_WINDOW_AFTER)
+            .min(len);
+        start..end
+    }
+
+    fn collect_missing_covers(&mut self, active_nav: i32) -> Vec<String> {
         let mut candidates: Vec<String> = Vec::new();
         let mut push_opt = |opt: Option<&str>| {
             if let Some(u) = opt
@@ -294,35 +323,63 @@ impl AppState {
         for tr in self.home_tracks.iter().take(20) {
             push_opt(tr.cover_url.as_deref());
         }
-        for pl in self.live_playlists.iter().take(30) {
+        let pl_range = Self::visible_window(
+            self.live_playlists.len(),
+            self.playlist_list_first_visible,
+            self.playlist_list_visible_count,
+        );
+        for pl in &self.live_playlists[pl_range] {
             push_opt(pl.cover_url.as_deref());
         }
-        for tr in self.saved_tracks.iter().take(50) {
-            push_opt(tr.cover_url.as_deref());
-        }
-        for alb in self.saved_albums.iter().take(20) {
+        for alb in self.saved_albums.iter().take(50) {
             push_opt(alb.cover_url.as_deref());
         }
-        for art in self.live_artists.iter().take(30) {
+        for art in self.live_artists.iter().take(50) {
             push_opt(art.cover_url.as_deref());
         }
-        for tr in self.search_results.iter().take(10) {
+        for tr in self.search_results.iter().take(20) {
             push_opt(tr.cover_url.as_deref());
         }
-        if let Some(pl_uri) = self.active_live_playlist().map(|p| p.uri.clone())
+
+        // Prioritize the currently visible scroll window of Saved Tracks / Playlist / Album.
+        if active_nav == 3
+            && let Some(pl_uri) = self.active_live_playlist().map(|p| p.uri.clone())
             && let Some(tracks) = self.playlist_tracks_cache.get(&pl_uri)
         {
-            for tr in tracks.iter().take(50) {
+            let range = Self::visible_window(
+                tracks.len(),
+                self.track_list_first_visible,
+                self.track_list_visible_count,
+            );
+            for tr in &tracks[range] {
                 push_opt(tr.cover_url.as_deref());
             }
-        }
-        if !self.active_album_uri.is_empty()
-            && let Some(alb) = self
+        } else if active_nav == 1 && !self.active_album_uri.is_empty() {
+            if let Some(alb) = self
                 .saved_albums
                 .iter()
                 .find(|a| a.uri == self.active_album_uri)
-        {
-            for tr in alb.tracks.iter().take(50) {
+            {
+                let range = Self::visible_window(
+                    alb.tracks.len(),
+                    self.track_list_first_visible,
+                    self.track_list_visible_count,
+                );
+                for tr in &alb.tracks[range] {
+                    push_opt(tr.cover_url.as_deref());
+                }
+            }
+        } else if active_nav == 1 && self.library_tab == 0 {
+            let range = Self::visible_window(
+                self.saved_tracks.len(),
+                self.track_list_first_visible,
+                self.track_list_visible_count,
+            );
+            for tr in &self.saved_tracks[range] {
+                push_opt(tr.cover_url.as_deref());
+            }
+        } else {
+            for tr in self.saved_tracks.iter().take(40) {
                 push_opt(tr.cover_url.as_deref());
             }
         }
@@ -347,23 +404,60 @@ impl AppState {
                 keep.insert(u.to_owned());
             }
         };
-        for tr in &self.home_tracks {
+        for tr in self.home_tracks.iter().take(20) {
             mark(tr.cover_url.as_deref());
         }
-        for pl in &self.live_playlists {
+        let pl_range = Self::visible_window(
+            self.live_playlists.len(),
+            self.playlist_list_first_visible,
+            self.playlist_list_visible_count,
+        );
+        for pl in &self.live_playlists[pl_range] {
             mark(pl.cover_url.as_deref());
         }
-        for tr in &self.saved_tracks {
-            mark(tr.cover_url.as_deref());
-        }
-        for alb in &self.saved_albums {
+        for alb in self.saved_albums.iter().take(50) {
             mark(alb.cover_url.as_deref());
         }
-        for art in &self.live_artists {
+        for art in self.live_artists.iter().take(50) {
             mark(art.cover_url.as_deref());
         }
         for tr in &self.search_results {
             mark(tr.cover_url.as_deref());
+        }
+        let saved_range = Self::visible_window(
+            self.saved_tracks.len(),
+            self.track_list_first_visible,
+            self.track_list_visible_count,
+        );
+        for tr in &self.saved_tracks[saved_range] {
+            mark(tr.cover_url.as_deref());
+        }
+        if let Some(pl_uri) = self.active_live_playlist().map(|p| p.uri.clone())
+            && let Some(tracks) = self.playlist_tracks_cache.get(&pl_uri)
+        {
+            let pl_tracks_range = Self::visible_window(
+                tracks.len(),
+                self.track_list_first_visible,
+                self.track_list_visible_count,
+            );
+            for tr in &tracks[pl_tracks_range] {
+                mark(tr.cover_url.as_deref());
+            }
+        }
+        if !self.active_album_uri.is_empty()
+            && let Some(alb) = self
+                .saved_albums
+                .iter()
+                .find(|a| a.uri == self.active_album_uri)
+        {
+            let alb_range = Self::visible_window(
+                alb.tracks.len(),
+                self.track_list_first_visible,
+                self.track_list_visible_count,
+            );
+            for tr in &alb.tracks[alb_range] {
+                mark(tr.cover_url.as_deref());
+            }
         }
         mark(self.active_live_cover_url.as_deref());
 
@@ -646,20 +740,21 @@ fn sync_ui(app: &AppWindow, mini: &MiniPlayerWindow, state: &mut AppState) {
         app.set_filter_chips(ModelRc::new(VecModel::from(chip_models(
             &PREVIEW_FILTER_CHIPS,
         ))));
-        app.set_playlists(ModelRc::new(VecModel::from(state.preview_playlists.clone())));
+        state.playlists_model.set_vec(state.preview_playlists.clone());
         app.set_saved_albums(ModelRc::new(VecModel::from(state.preview_albums.clone())));
         app.set_artists(ModelRc::new(VecModel::from(state.preview_artists.clone())));
 
         if active_nav == 3 {
-            let pl_name = state
+            let (pl_name, pl_total) = state
                 .preview_playlists
                 .iter()
                 .find(|p| p.id == state.active_playlist_id)
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| "Playlist View".into());
+                .map(|p| (p.name.clone(), p.track_count))
+                .unwrap_or_else(|| ("Playlist View".into(), 0));
             app.set_active_playlist_name(pl_name);
             app.set_active_playlist_uri("".into());
             app.set_active_playlist_url("".into());
+            app.set_active_playlist_total_tracks(pl_total);
         }
         if active_nav == 1 && !state.active_album_uri.is_empty() {
             app.set_active_album_name(state.active_album_uri.clone().into());
@@ -707,7 +802,8 @@ fn sync_ui(app: &AppWindow, mini: &MiniPlayerWindow, state: &mut AppState) {
         app.set_flow_outer_right(state.preview_tracks[wrap_idx(c, 2, len)].clone());
 
         let visible = filter_preview_tracks(state, active_nav);
-        app.set_visible_tracks(ModelRc::new(VecModel::from(visible)));
+        state.visible_track_cover_urls.clear();
+        state.visible_tracks_model.set_vec(visible);
         app.set_all_tracks(ModelRc::new(VecModel::from(state.preview_tracks.clone())));
 
         if !live_playback {
@@ -748,7 +844,7 @@ fn sync_ui(app: &AppWindow, mini: &MiniPlayerWindow, state: &mut AppState) {
                 .unwrap_or_default(),
         })
         .collect();
-    app.set_playlists(ModelRc::new(VecModel::from(playlist_items)));
+    state.playlists_model.set_vec(playlist_items);
 
     let album_items: Vec<AlbumItem> = state
         .saved_albums
@@ -815,10 +911,12 @@ fn sync_ui(app: &AppWindow, mini: &MiniPlayerWindow, state: &mut AppState) {
             app.set_active_playlist_name(pl.name.clone().into());
             app.set_active_playlist_uri(pl.uri.clone().into());
             app.set_active_playlist_url(pl.external_url.clone().unwrap_or_default().into());
+            app.set_active_playlist_total_tracks(pl.track_count);
         } else {
             app.set_active_playlist_name("Playlists".into());
             app.set_active_playlist_uri("".into());
             app.set_active_playlist_url("".into());
+            app.set_active_playlist_total_tracks(0);
         }
     }
 
@@ -836,48 +934,75 @@ fn sync_ui(app: &AppWindow, mini: &MiniPlayerWindow, state: &mut AppState) {
         }
     }
 
-    let visible: Vec<TrackItem> = if !state.search_query.trim().is_empty() {
-        state
-            .search_results
-            .iter()
-            .map(|t| state.track_to_ui(t))
-            .collect()
-    } else if active_nav == 3 {
-        state
-            .active_live_playlist()
-            .and_then(|pl| state.playlist_tracks_cache.get(&pl.uri))
-            .map(|tracks| tracks.iter().map(|t| state.track_to_ui(t)).collect())
-            .unwrap_or_default()
-    } else if active_nav == 1 {
-        if !state.active_album_uri.is_empty() {
+    let (visible, visible_cover_urls): (Vec<TrackItem>, Vec<Option<String>>) =
+        if !state.search_query.trim().is_empty() {
+            (
+                state
+                    .search_results
+                    .iter()
+                    .map(|t| state.track_to_ui(t))
+                    .collect(),
+                state
+                    .search_results
+                    .iter()
+                    .map(|t| t.cover_url.clone())
+                    .collect(),
+            )
+        } else if active_nav == 3 {
             state
-                .saved_albums
-                .iter()
-                .find(|a| a.uri == state.active_album_uri)
-                .map(|alb| alb.tracks.iter().map(|t| state.track_to_ui(t)).collect())
+                .active_live_playlist()
+                .and_then(|pl| state.playlist_tracks_cache.get(&pl.uri))
+                .map(|tracks| {
+                    (
+                        tracks.iter().map(|t| state.track_to_ui(t)).collect(),
+                        tracks.iter().map(|t| t.cover_url.clone()).collect(),
+                    )
+                })
                 .unwrap_or_default()
-        } else if state.library_tab == 0 {
-            state
-                .saved_tracks
-                .iter()
-                .map(|t| state.track_to_ui(t))
-                .collect()
+        } else if active_nav == 1 {
+            if !state.active_album_uri.is_empty() {
+                state
+                    .saved_albums
+                    .iter()
+                    .find(|a| a.uri == state.active_album_uri)
+                    .map(|alb| {
+                        (
+                            alb.tracks.iter().map(|t| state.track_to_ui(t)).collect(),
+                            alb.tracks.iter().map(|t| t.cover_url.clone()).collect(),
+                        )
+                    })
+                    .unwrap_or_default()
+            } else if state.library_tab == 0 {
+                (
+                    state
+                        .saved_tracks
+                        .iter()
+                        .map(|t| state.track_to_ui(t))
+                        .collect(),
+                    state
+                        .saved_tracks
+                        .iter()
+                        .map(|t| t.cover_url.clone())
+                        .collect(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            }
         } else {
-            Vec::new()
-        }
-    } else {
-        spotify_api::filter_home_tracks(
-            &state.home_tracks,
-            &state.saved_tracks,
-            &state.liked_uris,
-            state.selected_chip,
-        )
-        .iter()
-        .map(|t| state.track_to_ui(t))
-        .collect()
-    };
+            let filtered = spotify_api::filter_home_tracks(
+                &state.home_tracks,
+                &state.saved_tracks,
+                &state.liked_uris,
+                state.selected_chip,
+            );
+            (
+                filtered.iter().map(|t| state.track_to_ui(t)).collect(),
+                filtered.iter().map(|t| t.cover_url.clone()).collect(),
+            )
+        };
 
-    app.set_visible_tracks(ModelRc::new(VecModel::from(visible)));
+    state.visible_track_cover_urls = visible_cover_urls;
+    state.visible_tracks_model.set_vec(visible);
     app.set_all_tracks(ModelRc::new(VecModel::from(home_ui.clone())));
 
     // Ensure queued tracks are interned so clicking any queued row plays cleanly.
@@ -938,6 +1063,123 @@ fn sync_ui(app: &AppWindow, mini: &MiniPlayerWindow, state: &mut AppState) {
             mini.set_progress(0.0);
             mini.set_current_lyric("Ready to stream with Lunatify (PC)".into());
         }
+    }
+}
+
+/// Patch only UI rows affected by newly decoded cover URLs so scrolling stays at 60 FPS with zero jump.
+fn refresh_decoded_covers(
+    app: &AppWindow,
+    mini: &MiniPlayerWindow,
+    state: &mut AppState,
+    urls: &HashSet<String>,
+) {
+    if !state.is_live_catalog || urls.is_empty() {
+        return;
+    }
+
+    for (row, cover_opt) in state.visible_track_cover_urls.iter().enumerate() {
+        if let Some(url) = cover_opt
+            && urls.contains(url)
+            && let Some(img) = state.cover_images.get(url)
+            && let Some(mut item) = state.visible_tracks_model.row_data(row)
+        {
+            item.cover = img.clone();
+            state.visible_tracks_model.set_row_data(row, item);
+        }
+    }
+
+    for (row, pl) in state.live_playlists.iter().enumerate() {
+        if let Some(url) = pl.cover_url.as_deref()
+            && urls.contains(url)
+            && let Some(img) = state.cover_images.get(url)
+            && let Some(mut item) = state.playlists_model.row_data(row)
+        {
+            item.cover = img.clone();
+            state.playlists_model.set_row_data(row, item);
+        }
+    }
+
+    let touches_home = state
+        .home_tracks
+        .iter()
+        .any(|t| t.cover_url.as_deref().is_some_and(|u| urls.contains(u)));
+    if touches_home && !state.home_tracks.is_empty() {
+        let home_ui: Vec<TrackItem> = state
+            .home_tracks
+            .iter()
+            .map(|t| state.track_to_ui(t))
+            .collect();
+        let flow_len = home_ui.len();
+        let c = state.flow_center_idx % flow_len;
+        app.set_flow_outer_left(home_ui[wrap_idx(c, -2, flow_len)].clone());
+        app.set_flow_inner_left(home_ui[wrap_idx(c, -1, flow_len)].clone());
+        app.set_flow_center(home_ui[c].clone());
+        app.set_flow_inner_right(home_ui[wrap_idx(c, 1, flow_len)].clone());
+        app.set_flow_outer_right(home_ui[wrap_idx(c, 2, flow_len)].clone());
+        app.set_all_tracks(ModelRc::new(VecModel::from(home_ui)));
+    }
+
+    let touches_albums = state
+        .saved_albums
+        .iter()
+        .any(|a| a.cover_url.as_deref().is_some_and(|u| urls.contains(u)));
+    if touches_albums {
+        let album_items: Vec<AlbumItem> = state
+            .saved_albums
+            .iter()
+            .enumerate()
+            .map(|(idx, alb)| AlbumItem {
+                id: (idx + 1) as i32,
+                uri: alb.uri.clone().into(),
+                name: alb.name.clone().into(),
+                artist: alb.artist.clone().into(),
+                release_year: alb.release_year.clone().into(),
+                track_count: alb.track_count,
+                cover: alb
+                    .cover_url
+                    .as_deref()
+                    .and_then(|u| state.cover_images.get(u))
+                    .cloned()
+                    .unwrap_or_default(),
+            })
+            .collect();
+        app.set_saved_albums(ModelRc::new(VecModel::from(album_items)));
+    }
+
+    let touches_artists = state
+        .live_artists
+        .iter()
+        .any(|a| a.cover_url.as_deref().is_some_and(|u| urls.contains(u)));
+    if touches_artists {
+        let artist_items: Vec<ArtistItem> = state
+            .live_artists
+            .iter()
+            .map(|art| ArtistItem {
+                uri: art.uri.clone().into(),
+                name: art.name.clone().into(),
+                genre: art.subtitle.clone().into(),
+                tracks: 0,
+                cover: art
+                    .cover_url
+                    .as_deref()
+                    .and_then(|u| state.cover_images.get(u))
+                    .cloned()
+                    .unwrap_or_default(),
+            })
+            .collect();
+        app.set_artists(ModelRc::new(VecModel::from(artist_items)));
+    }
+
+    if let Some(active_url) = state.active_live_cover_url.as_deref()
+        && urls.contains(active_url)
+        && let Some(img) = state.cover_images.get(active_url)
+    {
+        let mut cur = app.get_current_track();
+        cur.cover = img.clone();
+        app.set_current_track(cur);
+        let mut mcur = mini.get_current_track();
+        mcur.cover = img.clone();
+        mini.set_current_track(mcur);
     }
 }
 
@@ -1091,6 +1333,9 @@ fn run_interactive(
         preview_tracks[5].id,
     ];
 
+    let visible_tracks_model = Rc::new(VecModel::<TrackItem>::default());
+    let playlists_model = Rc::new(VecModel::<PlaylistItem>::default());
+
     let state = Rc::new(RefCell::new(AppState {
         config: cfg.clone(),
         covers_dir: covers_dir.to_path_buf(),
@@ -1115,6 +1360,7 @@ fn run_interactive(
         saved_albums: Vec::new(),
         live_playlists: Vec::new(),
         playlist_tracks_cache: HashMap::new(),
+        playlist_tracks_complete: HashSet::new(),
         live_artists: Vec::new(),
         search_results: Vec::new(),
         liked_uris: HashSet::new(),
@@ -1127,6 +1373,14 @@ fn run_interactive(
         track_by_id: HashMap::new(),
         cover_images: HashMap::new(),
         requested_cover_urls: HashSet::new(),
+        pending_cover_repaint_urls: HashSet::new(),
+        visible_tracks_model: visible_tracks_model.clone(),
+        visible_track_cover_urls: Vec::new(),
+        playlists_model: playlists_model.clone(),
+        track_list_first_visible: 0,
+        track_list_visible_count: 24,
+        playlist_list_first_visible: 0,
+        playlist_list_visible_count: 30,
         active_live_uri: String::new(),
         active_live_cover_url: None,
         live_lyrics: Vec::new(),
@@ -1141,6 +1395,8 @@ fn run_interactive(
 
     let app = AppWindow::new()?;
     let mini = MiniPlayerWindow::new()?;
+    app.set_visible_tracks(ModelRc::from(visible_tracks_model));
+    app.set_playlists(ModelRc::from(playlists_model));
     let desktop_actions = DesktopActionQueue::new(app.as_weak());
     let desktop_bridges: Rc<RefCell<Option<DesktopBridges>>> = Rc::new(RefCell::new(None));
     let core = Rc::new(CoreHandle::spawn(
@@ -1240,14 +1496,64 @@ fn run_interactive(
                         UiUpdate::PlaylistLoading(loading) => {
                             app.set_playlist_loading(loading);
                         }
-                        UiUpdate::PlaylistTracksLoaded {
+                        UiUpdate::PlaylistTracksPage {
                             playlist_uri,
                             mut tracks,
+                            total_items,
+                            reset,
+                            is_done,
                         } => {
                             st.intern_tracks(&mut tracks);
-                            st.playlist_tracks_cache.insert(playlist_uri, tracks);
-                            needs_immediate_sync = true;
-                            needs_cover_fetch = true;
+                            if total_items > 0
+                                && let Some(pl) = st
+                                    .live_playlists
+                                    .iter_mut()
+                                    .find(|p| p.uri == playlist_uri)
+                            {
+                                pl.track_count = total_items;
+                            }
+                            let is_active_pl = app.get_active_nav() == 3
+                                && st.search_query.trim().is_empty()
+                                && st
+                                    .active_live_playlist()
+                                    .is_some_and(|p| p.uri == playlist_uri);
+                            if is_active_pl && total_items > 0 {
+                                app.set_active_playlist_total_tracks(total_items);
+                            }
+
+                            if reset {
+                                st.playlist_tracks_complete.remove(&playlist_uri);
+                                st.playlist_tracks_cache
+                                    .insert(playlist_uri.clone(), tracks);
+                                needs_immediate_sync = true;
+                                needs_cover_fetch = true;
+                            } else {
+                                let prev_len = st
+                                    .playlist_tracks_cache
+                                    .get(&playlist_uri)
+                                    .map_or(0, Vec::len);
+                                if is_active_pl {
+                                    for tr in &tracks {
+                                        st.visible_track_cover_urls.push(tr.cover_url.clone());
+                                        st.visible_tracks_model.push(st.track_to_ui(tr));
+                                    }
+                                    let cover_horizon = st
+                                        .track_list_first_visible
+                                        .saturating_add(st.track_list_visible_count)
+                                        .saturating_add(COVER_WINDOW_AFTER);
+                                    if prev_len < cover_horizon {
+                                        needs_cover_fetch = true;
+                                    }
+                                }
+                                st.playlist_tracks_cache
+                                    .entry(playlist_uri.clone())
+                                    .or_default()
+                                    .extend(tracks);
+                            }
+
+                            if is_done {
+                                st.playlist_tracks_complete.insert(playlist_uri);
+                            }
                         }
                         UiUpdate::AlbumTracksLoaded {
                             album_uri,
@@ -1305,7 +1611,8 @@ fn run_interactive(
                             let buf =
                                 SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, width, height);
                             let img = slint::Image::from_rgba8(buf);
-                            st.cover_images.insert(url, img);
+                            st.cover_images.insert(url.clone(), img);
+                            st.pending_cover_repaint_urls.insert(url);
                             st.prune_ram_covers_if_needed();
                             needs_cover_repaint = true;
                         }
@@ -1497,12 +1804,13 @@ fn run_interactive(
                 }
 
                 if needs_cover_fetch {
-                    let missing = st.collect_missing_covers();
+                    let missing = st.collect_missing_covers(app.get_active_nav());
                     if !missing.is_empty() {
                         core.send(CoreCommand::FetchCovers(missing));
                     }
                 }
                 if needs_immediate_sync {
+                    st.pending_cover_repaint_urls.clear();
                     sync_ui(&app, &mini, &mut st);
                 }
                 if sync_desktop || needs_immediate_sync {
@@ -1525,7 +1833,8 @@ fn run_interactive(
                     move || {
                         if let (Some(app), Some(mini)) = (app_cl.upgrade(), mini_cl.upgrade()) {
                             let mut st = state_cl.borrow_mut();
-                            sync_ui(&app, &mini, &mut st);
+                            let pending = std::mem::take(&mut st.pending_cover_repaint_urls);
+                            refresh_decoded_covers(&app, &mini, &mut st, &pending);
                         }
                     },
                 );
@@ -2115,12 +2424,14 @@ fn run_interactive(
         let mini_weak = mini.as_weak();
         app.on_select_playlist(move |pl_id| {
             if let (Some(app), Some(mini)) = (app_weak.upgrade(), mini_weak.upgrade()) {
-                let load_cmd = {
+                let (load_cmd, missing_covers) = {
                     let mut st = state.borrow_mut();
                     st.active_playlist_id = pl_id;
+                    st.track_list_first_visible = 0;
+                    app.set_track_table_content_y(0.0);
                     let cmd = if st.is_live_catalog {
                         st.active_live_playlist().and_then(|pl| {
-                            if st.playlist_tracks_cache.contains_key(&pl.uri) {
+                            if st.playlist_tracks_complete.contains(&pl.uri) {
                                 None
                             } else {
                                 Some(CoreCommand::LoadPlaylistTracks {
@@ -2132,39 +2443,122 @@ fn run_interactive(
                     } else {
                         None
                     };
+                    if cmd.is_none() {
+                        app.set_playlist_loading(false);
+                    }
                     sync_ui(&app, &mini, &mut st);
-                    cmd
+                    let missing = if st.is_live_catalog {
+                        st.collect_missing_covers(3)
+                    } else {
+                        Vec::new()
+                    };
+                    (cmd, missing)
                 };
                 if let Some(cmd) = load_cmd {
                     core.send(cmd);
                 }
+                if !missing_covers.is_empty() {
+                    core.send(CoreCommand::FetchCovers(missing_covers));
+                }
             }
         });
     }
     {
         let state = state.clone();
+        let core = core.clone();
+        let app_weak = app.as_weak();
+        app.on_track_list_scrolled(move |first_row, visible_count| {
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
+            let missing = {
+                let mut st = state.borrow_mut();
+                st.track_list_first_visible = first_row.max(0) as usize;
+                st.track_list_visible_count = visible_count.clamp(12, 80) as usize;
+                if st.is_live_catalog {
+                    st.collect_missing_covers(app.get_active_nav())
+                } else {
+                    Vec::new()
+                }
+            };
+            if !missing.is_empty() {
+                core.send(CoreCommand::FetchCovers(missing));
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let core = core.clone();
+        let app_weak = app.as_weak();
+        app.on_playlist_list_scrolled(move |first_row, visible_count| {
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
+            let missing = {
+                let mut st = state.borrow_mut();
+                st.playlist_list_first_visible = first_row.max(0) as usize;
+                st.playlist_list_visible_count = visible_count.clamp(12, 80) as usize;
+                if st.is_live_catalog {
+                    st.collect_missing_covers(app.get_active_nav())
+                } else {
+                    Vec::new()
+                }
+            };
+            if !missing.is_empty() {
+                core.send(CoreCommand::FetchCovers(missing));
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let core = core.clone();
         let app_weak = app.as_weak();
         let mini_weak = mini.as_weak();
         app.on_nav_changed(move |nav| {
             if let (Some(app), Some(mini)) = (app_weak.upgrade(), mini_weak.upgrade()) {
-                let mut st = state.borrow_mut();
-                if nav != 1 {
-                    st.active_album_uri.clear();
+                let missing = {
+                    let mut st = state.borrow_mut();
+                    if nav != 1 {
+                        st.active_album_uri.clear();
+                    }
+                    st.track_list_first_visible = 0;
+                    app.set_track_table_content_y(0.0);
+                    sync_ui(&app, &mini, &mut st);
+                    if st.is_live_catalog {
+                        st.collect_missing_covers(nav)
+                    } else {
+                        Vec::new()
+                    }
+                };
+                if !missing.is_empty() {
+                    core.send(CoreCommand::FetchCovers(missing));
                 }
-                sync_ui(&app, &mini, &mut st);
             }
         });
     }
     {
         let state = state.clone();
+        let core = core.clone();
         let app_weak = app.as_weak();
         let mini_weak = mini.as_weak();
         app.on_select_library_tab(move |tab| {
             if let (Some(app), Some(mini)) = (app_weak.upgrade(), mini_weak.upgrade()) {
-                let mut st = state.borrow_mut();
-                st.library_tab = tab;
-                st.active_album_uri.clear();
-                sync_ui(&app, &mini, &mut st);
+                let missing = {
+                    let mut st = state.borrow_mut();
+                    st.library_tab = tab;
+                    st.active_album_uri.clear();
+                    st.track_list_first_visible = 0;
+                    app.set_track_table_content_y(0.0);
+                    sync_ui(&app, &mini, &mut st);
+                    if st.is_live_catalog {
+                        st.collect_missing_covers(1)
+                    } else {
+                        Vec::new()
+                    }
+                };
+                if !missing.is_empty() {
+                    core.send(CoreCommand::FetchCovers(missing));
+                }
             }
         });
     }
@@ -2176,8 +2570,10 @@ fn run_interactive(
         app.on_select_album(move |uri_or_name| {
             if let (Some(app), Some(mini)) = (app_weak.upgrade(), mini_weak.upgrade()) {
                 let key = uri_or_name.to_string();
-                let load_cmd = {
+                let (load_cmd, missing) = {
                     let mut st = state.borrow_mut();
+                    st.track_list_first_visible = 0;
+                    app.set_track_table_content_y(0.0);
                     let cmd = if st.is_live_catalog {
                         st.active_album_uri = key.clone();
                         st.saved_albums
@@ -2197,10 +2593,18 @@ fn run_interactive(
                         None
                     };
                     sync_ui(&app, &mini, &mut st);
-                    cmd
+                    let missing = if st.is_live_catalog {
+                        st.collect_missing_covers(1)
+                    } else {
+                        Vec::new()
+                    };
+                    (cmd, missing)
                 };
                 if let Some(cmd) = load_cmd {
                     core.send(cmd);
+                }
+                if !missing.is_empty() {
+                    core.send(CoreCommand::FetchCovers(missing));
                 }
             }
         });
@@ -2213,6 +2617,8 @@ fn run_interactive(
             if let (Some(app), Some(mini)) = (app_weak.upgrade(), mini_weak.upgrade()) {
                 let mut st = state.borrow_mut();
                 st.active_album_uri.clear();
+                st.track_list_first_visible = 0;
+                app.set_track_table_content_y(0.0);
                 sync_ui(&app, &mini, &mut st);
             }
         });
@@ -2293,6 +2699,7 @@ fn run_interactive(
             let is_live = {
                 let mut st = state.borrow_mut();
                 st.requested_cover_urls.clear();
+                st.playlist_tracks_complete.clear();
                 st.is_live_catalog
             };
             if is_live {
