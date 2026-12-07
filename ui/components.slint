@@ -1,0 +1,459 @@
+import { Theme } from "theme.slint";
+import { TrackItem } from "types.slint";
+import {
+    IconPlay,
+    IconPause,
+    IconChevronLeft,
+    IconChevronRight,
+    IconHeart,
+} from "icons.slint";
+
+export component BorderedPill inherits Rectangle {
+    in property <bool> active: false;
+    in property <length> corner-radius: Theme.radius-pill;
+    callback clicked;
+
+    height: 32px;
+    border-radius: root.corner-radius;
+    border-width: 1px;
+    border-color: root.active ? Theme.inverted-bg : (touch.has-hover ? Theme.border : Theme.border-subtle);
+    background: root.active ? Theme.inverted-bg : (touch.has-hover ? Theme.hover-bg : Theme.bg);
+    animate background, border-color, border-radius { duration: 170ms; easing: ease-out; }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    @children
+}
+
+export component IconCircleButton inherits Rectangle {
+    in property <bool> active: false;
+    in property <length> size: 32px;
+    callback clicked;
+
+    width: root.size;
+    height: root.size;
+    border-radius: Theme.cmd-mode ? 0px : root.size / 2;
+    border-width: 1px;
+    border-color: root.active ? Theme.inverted-bg : (touch.has-hover ? Theme.border : Theme.border-subtle);
+    background: root.active ? Theme.inverted-bg : (touch.has-hover ? Theme.hover-bg : Theme.bg);
+    animate background, border-color, border-radius { duration: 170ms; easing: ease-out; }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    @children
+}
+
+export component CoverArtFrame inherits Rectangle {
+    in property <image> cover;
+    in property <length> corner-radius: Theme.radius-card;
+    in property <color> frame-border: Theme.border;
+    in property <length> frame-width: 1px;
+
+    background: Theme.surface;
+    border-radius: root.corner-radius;
+    animate border-radius { duration: 170ms; easing: ease-out; }
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: root.corner-radius;
+        clip: true;
+        animate border-radius { duration: 170ms; easing: ease-out; }
+
+        Image {
+            width: 100%;
+            height: 100%;
+            source: root.cover;
+            image-fit: ImageFit.cover;
+        }
+
+        @children
+    }
+
+    // Sibling border overlay keeps 1px crisp outline on top of album art
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: root.corner-radius;
+        border-width: root.frame-width;
+        border-color: root.frame-border;
+        background: transparent;
+        animate border-color, border-radius { duration: 170ms; easing: ease-out; }
+    }
+}
+
+export component ProgressSlider inherits Rectangle {
+    in property <float> value: 0.0; // 0.0 .. 1.0
+    in property <length> track-height: 2px;
+    in property <length> handle-size: 10px;
+    callback changed(float);
+
+    height: 18px;
+    background: transparent;
+
+    property <float> clamped: Math.max(0.0, Math.min(1.0, root.value));
+
+    Rectangle {
+        x: 0px;
+        y: (parent.height - root.track-height) / 2;
+        width: parent.width;
+        height: root.track-height;
+        background: Theme.fg-dim;
+        border-radius: Theme.cmd-mode ? 0px : root.track-height / 2;
+    }
+
+    Rectangle {
+        x: 0px;
+        y: (parent.height - root.track-height) / 2;
+        width: parent.width * root.clamped;
+        height: root.track-height;
+        background: Theme.fg;
+        border-radius: Theme.cmd-mode ? 0px : root.track-height / 2;
+    }
+
+    Rectangle {
+        x: Math.max(0px, Math.min(parent.width - root.handle-size, parent.width * root.clamped - root.handle-size / 2));
+        y: (parent.height - root.handle-size) / 2;
+        width: root.handle-size;
+        height: root.handle-size;
+        border-radius: Theme.cmd-mode ? 0px : root.handle-size / 2;
+        background: Theme.fg;
+        border-width: 1px;
+        border-color: Theme.bg;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            if (root.width > 0px) {
+                root.changed(Math.max(0.0, Math.min(1.0, self.mouse-x / root.width)));
+            }
+        }
+        moved => {
+            if (self.pressed && root.width > 0px) {
+                root.changed(Math.max(0.0, Math.min(1.0, self.mouse-x / root.width)));
+            }
+        }
+    }
+}
+
+export component TrackRowCard inherits Rectangle {
+    in property <TrackItem> item;
+    in property <bool> is-current: false;
+    callback clicked;
+    callback like-clicked;
+
+    width: 156px;
+    height: 170px;
+    background: touch.has-hover || root.is-current ? Theme.surface-elevated : Theme.surface;
+    border-radius: Theme.radius-card;
+    border-width: 1px;
+    border-color: root.is-current ? Theme.border : (touch.has-hover ? Theme.border : Theme.border-subtle);
+    animate background, border-color, border-radius { duration: 170ms; easing: ease-out; }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 6px;
+
+        CoverArtFrame {
+            height: 108px;
+            cover: root.item.cover;
+            corner-radius: Theme.radius-sm;
+            frame-border: root.is-current ? Theme.border : Theme.border-subtle;
+
+            if root.is-current : Rectangle {
+                x: 6px;
+                y: 6px;
+                width: 52px;
+                height: 18px;
+                border-radius: Theme.radius-sm;
+                background: Theme.inverted-bg;
+                Text {
+                    text: "PLAYING";
+                    color: Theme.inverted-fg;
+                    font-size: 9px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 2px;
+            HorizontalLayout {
+                spacing: 4px;
+                Text {
+                    text: root.item.title;
+                    color: Theme.fg;
+                    font-size: 12px;
+                    font-weight: 700;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                Rectangle {
+                    width: 18px;
+                    height: 18px;
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.like-clicked(); }
+                    }
+                    IconHeart {
+                        x: 1px;
+                        y: 1px;
+                        width: 15px;
+                        height: 15px;
+                        filled: root.item.liked;
+                        icon-color: root.item.liked ? Theme.fg : Theme.fg-dim;
+                    }
+                }
+            }
+            Text {
+                text: root.item.artist;
+                color: Theme.fg-muted;
+                font-size: 12px;
+                font-weight: 600;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+export component CoverFlowCarousel inherits Rectangle {
+    in property <TrackItem> outer-left;
+    in property <TrackItem> inner-left;
+    in property <TrackItem> center;
+    in property <TrackItem> inner-right;
+    in property <TrackItem> outer-right;
+    in property <bool> is-playing: false;
+    in property <bool> center-is-current: true;
+    in property <length> slide-offset: 0px;
+
+    callback prev-slide;
+    callback next-slide;
+    callback play-center;
+    callback select-outer-left;
+    callback select-inner-left;
+    callback select-inner-right;
+    callback select-outer-right;
+
+    height: 276px;
+    background: transparent;
+
+    property <length> cx: self.width / 2;
+    property <bool> show-outer: self.width >= 820px;
+
+    // 1. Outer Left (back layer)
+    if root.show-outer : CoverArtFrame {
+        x: root.cx - 378px + root.slide-offset;
+        y: ol-touch.has-hover ? 44px : 52px;
+        width: 172px;
+        height: 172px;
+        cover: root.outer-left.cover;
+        corner-radius: Theme.radius-card;
+        frame-border: ol-touch.has-hover ? Theme.border : Theme.border-subtle;
+        animate x { duration: 230ms; easing: ease-out; }
+        animate y { duration: 150ms; easing: ease-out; }
+
+        Rectangle {
+            background: ol-touch.has-hover ? Theme.flow-scrim-inner : Theme.flow-scrim-outer;
+            animate background { duration: 150ms; easing: ease-out; }
+        }
+        ol-touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.select-outer-left(); }
+        }
+    }
+
+    // 2. Outer Right (back layer)
+    if root.show-outer : CoverArtFrame {
+        x: root.cx + 206px + root.slide-offset;
+        y: or-touch.has-hover ? 44px : 52px;
+        width: 172px;
+        height: 172px;
+        cover: root.outer-right.cover;
+        corner-radius: Theme.radius-card;
+        frame-border: or-touch.has-hover ? Theme.border : Theme.border-subtle;
+        animate x { duration: 230ms; easing: ease-out; }
+        animate y { duration: 150ms; easing: ease-out; }
+
+        Rectangle {
+            background: or-touch.has-hover ? Theme.flow-scrim-inner : Theme.flow-scrim-outer;
+            animate background { duration: 150ms; easing: ease-out; }
+        }
+        or-touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.select-outer-right(); }
+        }
+    }
+
+    // 3. Inner Left (mid layer)
+    CoverArtFrame {
+        x: root.cx - 258px + root.slide-offset;
+        y: il-touch.has-hover ? 22px : 30px;
+        width: 216px;
+        height: 216px;
+        cover: root.inner-left.cover;
+        corner-radius: Theme.radius-card;
+        frame-border: Theme.border;
+        animate x { duration: 230ms; easing: ease-out; }
+        animate y { duration: 150ms; easing: ease-out; }
+
+        Rectangle {
+            background: il-touch.has-hover ? transparent : Theme.flow-scrim-inner;
+            animate background { duration: 150ms; easing: ease-out; }
+        }
+        il-touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.select-inner-left(); }
+        }
+    }
+
+    // 4. Inner Right (mid layer)
+    CoverArtFrame {
+        x: root.cx + 42px + root.slide-offset;
+        y: ir-touch.has-hover ? 22px : 30px;
+        width: 216px;
+        height: 216px;
+        cover: root.inner-right.cover;
+        corner-radius: Theme.radius-card;
+        frame-border: Theme.border;
+        animate x { duration: 230ms; easing: ease-out; }
+        animate y { duration: 150ms; easing: ease-out; }
+
+        Rectangle {
+            background: ir-touch.has-hover ? transparent : Theme.flow-scrim-inner;
+            animate background { duration: 150ms; easing: ease-out; }
+        }
+        ir-touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.select-inner-right(); }
+        }
+    }
+
+    // 5. Center Hero Card (front layer)
+    CoverArtFrame {
+        x: root.cx - 133px + root.slide-offset;
+        y: 5px;
+        width: 266px;
+        height: 266px;
+        cover: root.center.cover;
+        corner-radius: Theme.radius-hero;
+        frame-border: Theme.border;
+        frame-width: 1.5px;
+        animate x { duration: 230ms; easing: ease-out; }
+
+        // Bottom legibility band for crisp title + play control
+        Rectangle {
+            x: 0px;
+            y: parent.height - 62px;
+            width: parent.width;
+            height: 62px;
+            background: Theme.hero-band-bg;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.border-subtle;
+            }
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 12px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 10px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    alignment: LayoutAlignment.center;
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: root.center.title;
+                        color: Theme.hero-band-fg;
+                        font-size: 15px;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.center.artist;
+                        color: Theme.hero-band-muted;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                }
+
+                Rectangle {
+                    width: 40px;
+                    height: 40px;
+                    y: (parent.height - 40px) / 2 - 8px;
+                    border-radius: Theme.cmd-mode ? 0px : 20px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    background: play-touch.has-hover ? Theme.inverted-bg : Theme.bg;
+                    animate background, border-radius { duration: 150ms; easing: ease-out; }
+
+                    play-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.play-center(); }
+                    }
+
+                    if root.center-is-current && root.is-playing : IconPause {
+                        x: 11px;
+                        y: 11px;
+                        width: 18px;
+                        height: 18px;
+                        icon-color: play-touch.has-hover ? Theme.inverted-fg : Theme.fg;
+                    }
+                    if !(root.center-is-current && root.is-playing) : IconPlay {
+                        x: 11px;
+                        y: 11px;
+                        width: 18px;
+                        height: 18px;
+                        icon-color: play-touch.has-hover ? Theme.inverted-fg : Theme.fg;
+                    }
+                }
+            }
+        }
+    }
+
+    // Single Left / Right Carousel Step Controls (flanking Cover Flow cleanly)
+    IconCircleButton {
+        x: root.show-outer ? Math.max(8px, root.cx - 430px) : Math.max(8px, root.cx - 310px);
+        y: (parent.height - self.height) / 2;
+        size: 36px;
+        clicked => { root.prev-slide(); }
+        IconChevronLeft {
+            x: 10px;
+            y: 10px;
+            icon-color: Theme.fg;
+        }
+    }
+
+    IconCircleButton {
+        x: root.show-outer ? Math.min(parent.width - self.width - 8px, root.cx + 394px) : Math.min(parent.width - self.width - 8px, root.cx + 274px);
+        y: (parent.height - self.height) / 2;
+        size: 36px;
+        clicked => { root.next-slide(); }
+        IconChevronRight {
+            x: 10px;
+            y: 10px;
+            icon-color: Theme.fg;
+        }
+    }
+}

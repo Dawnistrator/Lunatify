@@ -1,0 +1,50 @@
+[package]
+name = "lunatify"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Lightweight pure-Rust + Slint desktop Spotify music client (Premium required)"
+readme = "README.md"
+
+[dependencies]
+slint = { version = "1.19.1", features = [
+    "software-renderer-systemfonts",
+    "software-renderer-path",
+    "image-default-formats",
+    "unstable-winit-030",
+] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+rspotify = { version = "0.16.1", default-features = false, features = ["client-reqwest", "reqwest-native-tls"] }
+librespot-core = "0.8.0"
+librespot-playback = "0.8.0"
+librespot-connect = "0.8.0"
+librespot-metadata = "0.8.0"
+librespot-discovery = "0.8.0"
+librespot-protocol = "0.8.0"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+souvlaki = "0.9.3"
+tray-icon = "0.28.0"
+global-hotkey = "0.11.0"
+keyring = "4.2.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+directories = "6"
+url = "2"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[build-dependencies]
+slint-build = "1.19.1"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1.34"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

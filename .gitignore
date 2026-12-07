@@ -1,0 +1,22 @@
+# Rust / Cargo build outputs
+target/
+**/*.rs.bk
+*.pdb
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+
+# Local secrets, logs, & caches
+.env
+.env.*
+config.local.toml
+*.log
+cache/
+
+# Local Antigravity instructions & session memory (kept local)
+AGENTS.md
+MEMORY.md

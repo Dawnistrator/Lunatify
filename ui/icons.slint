@@ -1,0 +1,628 @@
+import { Theme } from "theme.slint";
+
+export component IconHome inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 18px;
+    height: 18px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.8px;
+        fill: transparent;
+        MoveTo { x: 3; y: 10.5; }
+        LineTo { x: 12; y: 3; }
+        LineTo { x: 21; y: 10.5; }
+        LineTo { x: 21; y: 20.5; }
+        LineTo { x: 15; y: 20.5; }
+        LineTo { x: 15; y: 14; }
+        LineTo { x: 9; y: 14; }
+        LineTo { x: 9; y: 20.5; }
+        LineTo { x: 3; y: 20.5; }
+        Close {}
+    }
+}
+
+export component IconLibrary inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 18px;
+    height: 18px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.8px;
+        fill: transparent;
+        MoveTo { x: 4; y: 4; }
+        LineTo { x: 10; y: 4; }
+        LineTo { x: 10; y: 10; }
+        LineTo { x: 4; y: 10; }
+        Close {}
+        MoveTo { x: 14; y: 4; }
+        LineTo { x: 20; y: 4; }
+        LineTo { x: 20; y: 10; }
+        LineTo { x: 14; y: 10; }
+        Close {}
+        MoveTo { x: 4; y: 14; }
+        LineTo { x: 10; y: 14; }
+        LineTo { x: 10; y: 20; }
+        LineTo { x: 4; y: 20; }
+        Close {}
+        MoveTo { x: 14; y: 14; }
+        LineTo { x: 20; y: 14; }
+        LineTo { x: 20; y: 20; }
+        LineTo { x: 14; y: 20; }
+        Close {}
+    }
+}
+
+export component IconArtist inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 18px;
+    height: 18px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.8px;
+        fill: transparent;
+        MoveTo { x: 12; y: 4; }
+        ArcTo { radius-x: 4; radius-y: 4; x: 12; y: 12; sweep: true; }
+        ArcTo { radius-x: 4; radius-y: 4; x: 12; y: 4; sweep: true; }
+        MoveTo { x: 4.5; y: 20.5; }
+        QuadraticTo { control-x: 12; control-y: 14.5; x: 19.5; y: 20.5; }
+    }
+}
+
+export component IconPlaylist inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 18px;
+    height: 18px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.8px;
+        fill: transparent;
+        MoveTo { x: 4; y: 6; }
+        LineTo { x: 16; y: 6; }
+        MoveTo { x: 4; y: 11; }
+        LineTo { x: 16; y: 11; }
+        MoveTo { x: 4; y: 16; }
+        LineTo { x: 11; y: 16; }
+        MoveTo { x: 15; y: 18; }
+        LineTo { x: 15; y: 11; }
+        LineTo { x: 20; y: 10; }
+        LineTo { x: 20; y: 17; }
+    }
+}
+
+export component IconSearch inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 16px;
+    height: 16px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.9px;
+        fill: transparent;
+        MoveTo { x: 10.5; y: 4; }
+        ArcTo { radius-x: 6.5; radius-y: 6.5; x: 10.5; y: 17; sweep: true; }
+        ArcTo { radius-x: 6.5; radius-y: 6.5; x: 10.5; y: 4; sweep: true; }
+        MoveTo { x: 15.5; y: 15.5; }
+        LineTo { x: 20.5; y: 20.5; }
+    }
+}
+
+export component IconHeart inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    in property <bool> filled: false;
+    width: 16px;
+    height: 16px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.8px;
+        fill: root.filled ? root.icon-color : transparent;
+        MoveTo { x: 12; y: 20.5; }
+        LineTo { x: 4.5; y: 13; }
+        ArcTo { radius-x: 4.5; radius-y: 4.5; x: 12; y: 7; sweep: true; }
+        ArcTo { radius-x: 4.5; radius-y: 4.5; x: 19.5; y: 13; sweep: true; }
+        Close {}
+    }
+}
+
+export component IconSettings inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 16px;
+    height: 16px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.8px;
+        fill: transparent;
+        MoveTo { x: 12; y: 8; }
+        ArcTo { radius-x: 4; radius-y: 4; x: 12; y: 16; sweep: true; }
+        ArcTo { radius-x: 4; radius-y: 4; x: 12; y: 8; sweep: true; }
+        MoveTo { x: 12; y: 3; }
+        LineTo { x: 12; y: 5.5; }
+        MoveTo { x: 12; y: 18.5; }
+        LineTo { x: 12; y: 21; }
+        MoveTo { x: 3; y: 12; }
+        LineTo { x: 5.5; y: 12; }
+        MoveTo { x: 18.5; y: 12; }
+        LineTo { x: 21; y: 12; }
+        MoveTo { x: 5.6; y: 5.6; }
+        LineTo { x: 7.4; y: 7.4; }
+        MoveTo { x: 16.6; y: 16.6; }
+        LineTo { x: 18.4; y: 18.4; }
+        MoveTo { x: 18.4; y: 5.6; }
+        LineTo { x: 16.6; y: 7.4; }
+        MoveTo { x: 7.4; y: 16.6; }
+        LineTo { x: 5.6; y: 18.4; }
+    }
+}
+
+export component IconLogout inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 16px;
+    height: 16px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.8px;
+        fill: transparent;
+        MoveTo { x: 10; y: 4; }
+        LineTo { x: 5; y: 4; }
+        LineTo { x: 5; y: 20; }
+        LineTo { x: 10; y: 20; }
+        MoveTo { x: 10; y: 12; }
+        LineTo { x: 20; y: 12; }
+        MoveTo { x: 16; y: 8; }
+        LineTo { x: 20; y: 12; }
+        LineTo { x: 16; y: 16; }
+    }
+}
+
+export component IconPlay inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 16px;
+    height: 16px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: root.icon-color;
+        MoveTo { x: 7; y: 4.5; }
+        LineTo { x: 19.5; y: 12; }
+        LineTo { x: 7; y: 19.5; }
+        Close {}
+    }
+}
+
+export component IconPause inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 16px;
+    height: 16px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: root.icon-color;
+        MoveTo { x: 6.5; y: 5; }
+        LineTo { x: 10.5; y: 5; }
+        LineTo { x: 10.5; y: 19; }
+        LineTo { x: 6.5; y: 19; }
+        Close {}
+        MoveTo { x: 13.5; y: 5; }
+        LineTo { x: 17.5; y: 5; }
+        LineTo { x: 17.5; y: 19; }
+        LineTo { x: 13.5; y: 19; }
+        Close {}
+    }
+}
+
+export component IconPrev inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 16px;
+    height: 16px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: root.icon-color;
+        MoveTo { x: 5; y: 5.5; }
+        LineTo { x: 7.5; y: 5.5; }
+        LineTo { x: 7.5; y: 18.5; }
+        LineTo { x: 5; y: 18.5; }
+        Close {}
+        MoveTo { x: 19; y: 5.5; }
+        LineTo { x: 9; y: 12; }
+        LineTo { x: 19; y: 18.5; }
+        Close {}
+    }
+}
+
+export component IconNext inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 16px;
+    height: 16px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: root.icon-color;
+        MoveTo { x: 16.5; y: 5.5; }
+        LineTo { x: 19; y: 5.5; }
+        LineTo { x: 19; y: 18.5; }
+        LineTo { x: 16.5; y: 18.5; }
+        Close {}
+        MoveTo { x: 5; y: 5.5; }
+        LineTo { x: 15; y: 12; }
+        LineTo { x: 5; y: 18.5; }
+        Close {}
+    }
+}
+
+export component IconShuffle inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 16px;
+    height: 16px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.8px;
+        fill: transparent;
+        MoveTo { x: 4; y: 7; }
+        LineTo { x: 9; y: 7; }
+        LineTo { x: 15; y: 17; }
+        LineTo { x: 20; y: 17; }
+        MoveTo { x: 17; y: 14; }
+        LineTo { x: 20; y: 17; }
+        LineTo { x: 17; y: 20; }
+        MoveTo { x: 4; y: 17; }
+        LineTo { x: 9; y: 17; }
+        LineTo { x: 15; y: 7; }
+        LineTo { x: 20; y: 7; }
+        MoveTo { x: 17; y: 4; }
+        LineTo { x: 20; y: 7; }
+        LineTo { x: 17; y: 10; }
+    }
+}
+
+export component IconRepeat inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 16px;
+    height: 16px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.8px;
+        fill: transparent;
+        MoveTo { x: 4; y: 12; }
+        LineTo { x: 4; y: 7; }
+        LineTo { x: 19; y: 7; }
+        MoveTo { x: 16; y: 4; }
+        LineTo { x: 19; y: 7; }
+        LineTo { x: 16; y: 10; }
+        MoveTo { x: 20; y: 12; }
+        LineTo { x: 20; y: 17; }
+        LineTo { x: 5; y: 17; }
+        MoveTo { x: 8; y: 14; }
+        LineTo { x: 5; y: 17; }
+        LineTo { x: 8; y: 20; }
+    }
+}
+
+export component IconVolume inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 16px;
+    height: 16px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.8px;
+        fill: transparent;
+        MoveTo { x: 4; y: 9.5; }
+        LineTo { x: 8; y: 9.5; }
+        LineTo { x: 13; y: 5.5; }
+        LineTo { x: 13; y: 18.5; }
+        LineTo { x: 8; y: 14.5; }
+        LineTo { x: 4; y: 14.5; }
+        Close {}
+        MoveTo { x: 16.5; y: 9; }
+        QuadraticTo { control-x: 19; control-y: 12; x: 16.5; y: 15; }
+        MoveTo { x: 19; y: 6.5; }
+        QuadraticTo { control-x: 22.5; control-y: 12; x: 19; y: 17.5; }
+    }
+}
+
+export component IconLyrics inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 16px;
+    height: 16px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.8px;
+        fill: transparent;
+        MoveTo { x: 4; y: 6; }
+        LineTo { x: 18; y: 6; }
+        MoveTo { x: 4; y: 11; }
+        LineTo { x: 20; y: 11; }
+        MoveTo { x: 4; y: 16; }
+        LineTo { x: 14; y: 16; }
+        MoveTo { x: 4; y: 20; }
+        LineTo { x: 11; y: 20; }
+    }
+}
+
+export component IconQueue inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 16px;
+    height: 16px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.8px;
+        fill: transparent;
+        MoveTo { x: 4; y: 7; }
+        LineTo { x: 20; y: 7; }
+        MoveTo { x: 4; y: 12; }
+        LineTo { x: 20; y: 12; }
+        MoveTo { x: 4; y: 17; }
+        LineTo { x: 13; y: 17; }
+        MoveTo { x: 16; y: 17; }
+        LineTo { x: 20; y: 17; }
+        MoveTo { x: 18; y: 15; }
+        LineTo { x: 18; y: 19; }
+    }
+}
+
+export component IconMiniPlayer inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 16px;
+    height: 16px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.8px;
+        fill: transparent;
+        MoveTo { x: 3; y: 5; }
+        LineTo { x: 21; y: 5; }
+        LineTo { x: 21; y: 19; }
+        LineTo { x: 3; y: 19; }
+        Close {}
+        MoveTo { x: 12; y: 12; }
+        LineTo { x: 19; y: 12; }
+        LineTo { x: 19; y: 17; }
+        LineTo { x: 12; y: 17; }
+        Close {}
+    }
+}
+
+export component IconTerminal inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 15px;
+    height: 15px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.9px;
+        fill: transparent;
+        MoveTo { x: 5; y: 7; }
+        LineTo { x: 10; y: 12; }
+        LineTo { x: 5; y: 17; }
+        MoveTo { x: 12; y: 17; }
+        LineTo { x: 19; y: 17; }
+    }
+}
+
+export component IconChevronLeft inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 16px;
+    height: 16px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 2.0px;
+        fill: transparent;
+        MoveTo { x: 15; y: 5; }
+        LineTo { x: 8; y: 12; }
+        LineTo { x: 15; y: 19; }
+    }
+}
+
+export component IconChevronRight inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 16px;
+    height: 16px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 2.0px;
+        fill: transparent;
+        MoveTo { x: 9; y: 5; }
+        LineTo { x: 16; y: 12; }
+        LineTo { x: 9; y: 19; }
+    }
+}
+
+export component IconClose inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 14px;
+    height: 14px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 2.0px;
+        fill: transparent;
+        MoveTo { x: 6; y: 6; }
+        LineTo { x: 18; y: 18; }
+        MoveTo { x: 18; y: 6; }
+        LineTo { x: 6; y: 18; }
+    }
+}
+
+export component IconPin inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 14px;
+    height: 14px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.8px;
+        fill: transparent;
+        MoveTo { x: 8; y: 4; }
+        LineTo { x: 16; y: 4; }
+        LineTo { x: 15; y: 11; }
+        LineTo { x: 18; y: 14; }
+        LineTo { x: 6; y: 14; }
+        LineTo { x: 9; y: 11; }
+        Close {}
+        MoveTo { x: 12; y: 14; }
+        LineTo { x: 12; y: 21; }
+    }
+}
+
+export component IconLunatifyLogo inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 22px;
+    height: 22px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.9px;
+        fill: transparent;
+        // Crescent moon + sound bar motif
+        MoveTo { x: 15.5; y: 4.5; }
+        ArcTo { radius-x: 8; radius-y: 8; x: 15.5; y: 19.5; large-arc: true; sweep: false; }
+        ArcTo { radius-x: 6.2; radius-y: 6.2; x: 15.5; y: 4.5; sweep: true; }
+        MoveTo { x: 16; y: 9; }
+        LineTo { x: 16; y: 15; }
+        MoveTo { x: 19.5; y: 7; }
+        LineTo { x: 19.5; y: 17; }
+    }
+}
+
+export component IconMinimize inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 12px;
+    height: 12px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.8px;
+        fill: transparent;
+        MoveTo { x: 4; y: 12; }
+        LineTo { x: 20; y: 12; }
+    }
+}
+
+export component IconMaximize inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 12px;
+    height: 12px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.8px;
+        fill: transparent;
+        MoveTo { x: 5; y: 5; }
+        LineTo { x: 19; y: 5; }
+        LineTo { x: 19; y: 19; }
+        LineTo { x: 5; y: 19; }
+        Close {}
+    }
+}
+
+export component IconRestore inherits Rectangle {
+    in property <color> icon-color: Theme.fg;
+    width: 12px;
+    height: 12px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.8px;
+        fill: transparent;
+        MoveTo { x: 4; y: 8; }
+        LineTo { x: 16; y: 8; }
+        LineTo { x: 16; y: 20; }
+        LineTo { x: 4; y: 20; }
+        Close {}
+        MoveTo { x: 8; y: 8; }
+        LineTo { x: 8; y: 4; }
+        LineTo { x: 20; y: 4; }
+        LineTo { x: 20; y: 16; }
+        LineTo { x: 16; y: 16; }
+    }
+}

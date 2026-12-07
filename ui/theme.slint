@@ -1,0 +1,97 @@
+export global Theme {
+    // 0: Pitch Black (IBM Plex Sans 4-weight TTF, #000/#FFF, Rounded)
+    // 1: CMD Green   (JetBrains Mono, #000/#00FF41, Sharp 0px)
+    // 2: Amber CRT   (JetBrains Mono, #000/#FFB000, Sharp 0px)
+    // 3: Cyan Matrix (JetBrains Mono, #000/#00F0FF, Sharp 0px)
+    // 4: Paper Swiss (IBM Plex Sans 4-weight TTF, #FFF/#000, Rounded)
+    // 5: Lunar       (IBM Plex Sans 4-weight TTF, #06050B/#F2ECFF + #9D6BFF Violet, Rounded)
+    in-out property <int> theme-id: 0;
+    in-out property <string> sans-font: "IBM Plex Sans";
+    in-out property <string> mono-font: "JetBrains Mono";
+
+    out property <bool> cmd-mode: root.theme-id == 1 || root.theme-id == 2 || root.theme-id == 3;
+    out property <bool> is-light: root.theme-id == 4;
+    out property <string> font-family: root.cmd-mode ? root.mono-font : root.sans-font;
+    out property <string> theme-short:
+        root.theme-id == 1 ? "CMD" :
+        root.theme-id == 2 ? "AMBER" :
+        root.theme-id == 3 ? "CYAN" :
+        root.theme-id == 4 ? "PAPER" :
+        root.theme-id == 5 ? "LUNAR" : "PITCH";
+
+    // Background & Surface Palette
+    out property <color> bg:
+        root.theme-id == 4 ? #FFFFFF :
+        root.theme-id == 5 ? #06050B : #000000;
+    out property <color> surface:
+        root.theme-id == 1 ? #000802 :
+        root.theme-id == 2 ? #0A0600 :
+        root.theme-id == 3 ? #00080A :
+        root.theme-id == 4 ? #F6F6F6 :
+        root.theme-id == 5 ? #0C0A14 : #050505;
+    out property <color> surface-elevated:
+        root.theme-id == 1 ? #001205 :
+        root.theme-id == 2 ? #140D00 :
+        root.theme-id == 3 ? #001317 :
+        root.theme-id == 4 ? #ECECEC :
+        root.theme-id == 5 ? #151124 : #0C0C0C;
+    out property <color> hover-bg:
+        root.theme-id == 1 ? #00260B :
+        root.theme-id == 2 ? #241700 :
+        root.theme-id == 3 ? #00242B :
+        root.theme-id == 4 ? #E2E2E2 :
+        root.theme-id == 5 ? #1E1833 : #161616;
+
+    // Foreground & Borders (high-legibility muted/dim tokens)
+    out property <color> fg:
+        root.theme-id == 1 ? #00FF41 :
+        root.theme-id == 2 ? #FFB000 :
+        root.theme-id == 3 ? #00F0FF :
+        root.theme-id == 4 ? #000000 :
+        root.theme-id == 5 ? #F2ECFF : #FFFFFF;
+    out property <color> fg-muted:
+        root.theme-id == 1 ? #33D95C :
+        root.theme-id == 2 ? #E0A020 :
+        root.theme-id == 3 ? #38C8D6 :
+        root.theme-id == 4 ? #404040 :
+        root.theme-id == 5 ? #D0C4F2 : #C4C4C4;
+    out property <color> fg-dim:
+        root.theme-id == 1 ? #1F8F3B :
+        root.theme-id == 2 ? #996608 :
+        root.theme-id == 3 ? #1E848F :
+        root.theme-id == 4 ? #6E6E6E :
+        root.theme-id == 5 ? #9F8FCC : #949494;
+
+    out property <color> border: root.theme-id == 5 ? #9D6BFF : root.fg;
+    out property <color> border-subtle:
+        root.theme-id == 1 ? #008A24 :
+        root.theme-id == 2 ? #8C5E00 :
+        root.theme-id == 3 ? #007C87 :
+        root.theme-id == 4 ? #B8B8B8 :
+        root.theme-id == 5 ? #3F316B : #474747;
+
+    out property <color> inverted-bg: root.theme-id == 5 ? #A87BFF : root.fg;
+    out property <color> inverted-fg: root.bg;
+    out property <color> scrim: root.is-light ? #00000088 : #000000CC;
+
+    // Cover Flow Overlay Scrims & Center Band
+    out property <color> hero-band-bg:
+        root.is-light ? #FFFFFFE5 :
+        root.theme-id == 5 ? #06050BD9 : #000000CC;
+    out property <color> hero-band-fg: root.is-light ? #000000 : root.fg;
+    out property <color> hero-band-muted: root.is-light ? #404040 : root.fg-muted;
+    out property <color> flow-scrim-inner:
+        root.is-light ? #FFFFFF55 :
+        root.theme-id == 5 ? #06050B66 : #00000055;
+    out property <color> flow-scrim-outer:
+        root.is-light ? #FFFFFF88 :
+        root.theme-id == 5 ? #06050B99 : #00000088;
+
+    // Dynamic Border Radii (rounded in Pitch Black / Paper Swiss / Lunar, sharp 0px in Terminal modes)
+    out property <length> radius-panel: root.cmd-mode ? 0px : 14px;
+    out property <length> radius-card: root.cmd-mode ? 0px : 12px;
+    out property <length> radius-hero: root.cmd-mode ? 0px : 16px;
+    out property <length> radius-pill: root.cmd-mode ? 0px : 18px;
+    out property <length> radius-chip: root.cmd-mode ? 0px : 16px;
+    out property <length> radius-sm: root.cmd-mode ? 0px : 8px;
+}

@@ -1,0 +1,45 @@
+export struct TrackItem {
+    id: int,
+    uri: string,
+    title: string,
+    artist: string,
+    album: string,
+    category: string,
+    duration-secs: int,
+    duration-str: string,
+    cover: image,
+    liked: bool,
+}
+
+export struct PlaylistItem {
+    id: int,
+    uri: string,
+    name: string,
+    track-count: int,
+    cover: image,
+}
+
+export struct AlbumItem {
+    id: int,
+    uri: string,
+    name: string,
+    artist: string,
+    release-year: string,
+    track-count: int,
+    cover: image,
+}
+
+export struct LyricLine {
+    time-ms: int,
+    time-secs: int,
+    time-str: string,
+    text: string,
+}
+
+export struct ArtistItem {
+    uri: string,
+    name: string,
+    genre: string,
+    tracks: int,
+    cover: image,
+}
