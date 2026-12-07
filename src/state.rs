@@ -1,5 +1,5 @@
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,6 +11,7 @@ use librespot_playback::player::{PlayerEvent, PlayerEventChannel};
 use rspotify::AuthCodePkceSpotify;
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::time::Instant as TokioInstant;
 
 use crate::auth::{
     self, AuthError, AuthenticatedSession, KeyringPlaybackCredStore, KeyringTokenStore,
@@ -30,8 +31,13 @@ use crate::{AppWindow, MiniPlayerWindow};
 
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
 const MAX_CONCURRENT_COVER_FETCHES: usize = 6;
-const CACHE_USAGE_REFRESH_THROTTLE_MS: u64 = 1500;
+const CACHE_USAGE_REFRESH_THROTTLE_MS: u64 = 3000;
+const AUDIO_CACHE_ENFORCE_THROTTLE_MS: u64 = 60_000;
 const MAX_PLAYBACK_WINDOW: usize = 250;
+const EOT_WATCHDOG_MS: u64 = 1800;
+const UNAVAILABLE_WATCHDOG_MS: u64 = 1200;
+const VOLUME_SYNC_DEBOUNCE_MS: u64 = 300;
+const MAX_AUTO_RECONNECT_ATTEMPTS: u32 = 5;
 
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,7 +190,7 @@ enum ConnectSource {
 struct ConnectStartOutcome {
     generation: u64,
     source: ConnectSource,
-    result: Result<(SpotifyPlayerEngine, PlayerEventChannel), PlayerEngineError>,
+    result: Result<(SpotifyPlayerEngine, PlayerEventChannel, oneshot::Receiver<()>), PlayerEngineError>,
 }
 
 struct PlaybackOAuthOutcome {
@@ -243,11 +249,12 @@ struct LyricsFetchOutcome {
 pub struct CoreHandle {
     tx: mpsc::Sender<CoreCommand>,
     ui_updates: Arc<Mutex<VecDeque<UiUpdate>>>,
+    ui_dispatch_scheduled: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl CoreHandle {
-    /// Spawn the dedicated `"lunatify-core"` OS thread hosting a 2-worker Tokio runtime.
+    /// Spawn the dedicated `"lunatify-core"` OS thread hosting a 4-worker Tokio runtime.
     pub fn spawn(
         app_weak: slint::Weak<AppWindow>,
         mini_weak: slint::Weak<MiniPlayerWindow>,
@@ -256,13 +263,15 @@ impl CoreHandle {
     ) -> Result<Self, std::io::Error> {
         let (tx, rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let ui_updates = Arc::new(Mutex::new(VecDeque::new()));
+        let ui_dispatch_scheduled = Arc::new(AtomicBool::new(false));
         let updates_cl = ui_updates.clone();
+        let scheduled_cl = ui_dispatch_scheduled.clone();
 
         let worker = std::thread::Builder::new()
             .name("lunatify-core".to_owned())
             .spawn(move || {
                 let runtime = match tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
+                    .worker_threads(4)
                     .enable_all()
                     .build()
                 {
@@ -278,6 +287,7 @@ impl CoreHandle {
                     cache,
                     initial_config,
                     updates_cl,
+                    scheduled_cl,
                     rx,
                 ));
             })?;
@@ -285,6 +295,7 @@ impl CoreHandle {
         Ok(Self {
             tx,
             ui_updates,
+            ui_dispatch_scheduled,
             worker: Mutex::new(Some(worker)),
         })
     }
@@ -299,6 +310,7 @@ impl CoreHandle {
     /// Drain pending background UI updates on the Slint main thread.
     #[must_use]
     pub fn drain_ui_updates(&self) -> Vec<UiUpdate> {
+        self.ui_dispatch_scheduled.store(false, Ordering::Release);
         let Ok(mut guard) = self.ui_updates.lock() else {
             return Vec::new();
         };
@@ -319,17 +331,38 @@ impl CoreHandle {
 fn emit_ui_update(
     app_weak: &slint::Weak<AppWindow>,
     ui_updates: &Arc<Mutex<VecDeque<UiUpdate>>>,
+    ui_dispatch_scheduled: &Arc<AtomicBool>,
     update: UiUpdate,
 ) {
     if let Ok(mut guard) = ui_updates.lock() {
+        // Coalesce consecutive position ticks so UI never processes stale intermediate positions.
+        if matches!(update, UiUpdate::LivePositionTick { .. })
+            && guard
+                .back()
+                .is_some_and(|prev| matches!(prev, UiUpdate::LivePositionTick { .. }))
+        {
+            guard.pop_back();
+        }
         guard.push_back(update);
     }
-    let app_cl = app_weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(app) = app_cl.upgrade() {
-            app.invoke_dispatch_core_updates();
+    if ui_dispatch_scheduled
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let app_cl = app_weak.clone();
+        let sched_cl = ui_dispatch_scheduled.clone();
+        if slint::invoke_from_event_loop(move || {
+            if let Some(app) = app_cl.upgrade() {
+                app.invoke_dispatch_core_updates();
+            } else {
+                sched_cl.store(false, Ordering::Release);
+            }
+        })
+        .is_err()
+        {
+            ui_dispatch_scheduled.store(false, Ordering::Release);
         }
-    });
+    }
 }
 
 fn push_auth_ui(
@@ -494,6 +527,195 @@ pub fn slice_playback_window(
     (sliced, clamped_start - window_start)
 }
 
+/// Authoritative coordinator-side playback queue & context tracker.
+///
+/// Preserves the full playlist/album context beyond `Spirc`'s 250-track window and prevents
+/// manual queue pops, `Spirc` `EndOfTrack` drops, or dealer reconnects from stalling playback.
+#[derive(Debug, Default)]
+pub struct PlaybackQueueController {
+    context_uris: Vec<String>,
+    current_index: Option<usize>,
+    manual_queue: VecDeque<QueuedSpotifyTrack>,
+    shuffle_on: bool,
+    repeat_mode: i32, // 0: Off, 1: All/Context, 2: One/Track
+    shuffle_step: usize,
+}
+
+impl PlaybackQueueController {
+    pub fn set_context(
+        &mut self,
+        uris: Vec<String>,
+        start_index: usize,
+        max_window: usize,
+    ) -> (Vec<String>, usize) {
+        if uris.is_empty() {
+            self.context_uris.clear();
+            self.current_index = None;
+            return (Vec::new(), 0);
+        }
+        let clamped = start_index.min(uris.len() - 1);
+        self.context_uris = uris;
+        self.current_index = Some(clamped);
+        slice_playback_window(self.context_uris.clone(), clamped, max_window)
+    }
+
+    pub fn set_single_track(&mut self, uri: String) {
+        if let Some(pos) = self.context_uris.iter().position(|u| u == &uri) {
+            self.current_index = Some(pos);
+        } else {
+            self.context_uris = vec![uri];
+            self.current_index = Some(0);
+        }
+    }
+
+    pub fn sync_playing_uri(&mut self, uri: &str) {
+        if self.context_uris.is_empty() {
+            return;
+        }
+        if let Some(cur) = self.current_index {
+            if self.context_uris.get(cur).is_some_and(|u| u == uri) {
+                return;
+            }
+            if cur + 1 < self.context_uris.len()
+                && self.context_uris[cur + 1] == uri
+            {
+                self.current_index = Some(cur + 1);
+                return;
+            }
+            if cur > 0 && self.context_uris[cur - 1] == uri {
+                self.current_index = Some(cur - 1);
+                return;
+            }
+        }
+        if let Some(pos) = self.context_uris.iter().position(|u| u == uri) {
+            self.current_index = Some(pos);
+        }
+    }
+
+    pub fn push_queue(&mut self, track: QueuedSpotifyTrack) -> Vec<QueuedSpotifyTrack> {
+        self.manual_queue.push_back(track);
+        self.manual_queue.iter().cloned().collect()
+    }
+
+    pub fn remove_queue(&mut self, idx: usize) -> Option<Vec<QueuedSpotifyTrack>> {
+        if idx < self.manual_queue.len() {
+            let _ = self.manual_queue.remove(idx);
+            Some(self.manual_queue.iter().cloned().collect())
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn has_manual_queue(&self) -> bool {
+        !self.manual_queue.is_empty()
+    }
+
+    pub fn set_shuffle(&mut self, enabled: bool) {
+        self.shuffle_on = enabled;
+    }
+
+    pub fn set_repeat_mode(&mut self, mode: i32) {
+        self.repeat_mode = mode.clamp(0, 2);
+    }
+
+    pub fn clear(&mut self) {
+        self.context_uris.clear();
+        self.current_index = None;
+        self.manual_queue.clear();
+        self.shuffle_step = 0;
+    }
+
+    fn build_continuation_after_current(&self, max_tail: usize) -> Vec<String> {
+        let len = self.context_uris.len();
+        if len == 0 || max_tail == 0 {
+            return Vec::new();
+        }
+        let start = self.current_index.map_or(0, |idx| idx + 1);
+        let mut tail = Vec::with_capacity(max_tail.min(len));
+        if start < len {
+            tail.extend(self.context_uris[start..].iter().take(max_tail).cloned());
+        }
+        if self.repeat_mode == 1 && tail.len() < max_tail {
+            let remaining = max_tail - tail.len();
+            tail.extend(self.context_uris.iter().take(remaining).cloned());
+        }
+        tail
+    }
+
+    /// Compute the next playback window `(uris, start_index, optional_queue_snapshot)`.
+    ///
+    /// - When `manual_queue` has a track, pops it and appends the remaining playlist context so
+    ///   playback seamlessly resumes the playlist right after the queued track.
+    /// - When advancing naturally past a 250-track `Spirc` window or recovering from a dropped
+    ///   `EndOfTrack`, slides cleanly to the next window in the full context.
+    pub fn advance_next(
+        &mut self,
+        max_window: usize,
+        explicit_skip: bool,
+    ) -> Option<(Vec<String>, usize, Option<Vec<QueuedSpotifyTrack>>)> {
+        if max_window == 0 {
+            return None;
+        }
+
+        if !explicit_skip
+            && self.repeat_mode == 2
+            && let Some(cur) = self.current_index
+            && cur < self.context_uris.len()
+        {
+            let (win, start) = slice_playback_window(self.context_uris.clone(), cur, max_window);
+            return Some((win, start, None));
+        }
+
+        if let Some(queued) = self.manual_queue.pop_front() {
+            let mut combined = Vec::with_capacity(max_window);
+            combined.push(queued.uri);
+            combined.extend(self.build_continuation_after_current(max_window.saturating_sub(1)));
+            let snapshot: Vec<QueuedSpotifyTrack> = self.manual_queue.iter().cloned().collect();
+            return Some((combined, 0, Some(snapshot)));
+        }
+
+        let len = self.context_uris.len();
+        if len == 0 {
+            return None;
+        }
+        let cur = self.current_index.unwrap_or(0).min(len - 1);
+        let next_idx = if self.shuffle_on && len > 1 {
+            self.shuffle_step = self.shuffle_step.wrapping_add(1);
+            let stride = 1 + ((self.shuffle_step * 7 + 3) % (len - 1));
+            (cur + stride) % len
+        } else if cur + 1 < len {
+            cur + 1
+        } else if self.repeat_mode == 1 {
+            0
+        } else {
+            return None;
+        };
+
+        self.current_index = Some(next_idx);
+        let (win, start) = slice_playback_window(self.context_uris.clone(), next_idx, max_window);
+        Some((win, start, None))
+    }
+
+    /// Return the current window around `current_index` (used to resume after a Spirc reconnect).
+    #[must_use]
+    pub fn current_window(&self, max_window: usize) -> Option<(Vec<String>, usize)> {
+        let cur = self.current_index?;
+        if cur >= self.context_uris.len() || max_window == 0 {
+            return None;
+        }
+        Some(slice_playback_window(self.context_uris.clone(), cur, max_window))
+    }
+}
+
+fn reconnect_backoff(attempt: u32) -> Duration {
+    match attempt {
+        0 => Duration::from_secs(2),
+        1 => Duration::from_secs(5),
+        _ => Duration::from_secs(10),
+    }
+}
+
 fn spawn_catalog_sync(
     client: AuthCodePkceSpotify,
     user_id: String,
@@ -589,6 +811,7 @@ async fn run_coordinator(
     cache: CacheManager,
     mut current_config: AppConfig,
     ui_updates: Arc<Mutex<VecDeque<UiUpdate>>>,
+    ui_dispatch_scheduled: Arc<AtomicBool>,
     mut cmd_rx: mpsc::Receiver<CoreCommand>,
 ) {
     let store: Arc<dyn TokenStore> = Arc::new(KeyringTokenStore::default());
@@ -608,13 +831,24 @@ async fn run_coordinator(
 
     let mut player_engine: Option<SpotifyPlayerEngine> = None;
     let mut player_events: Option<PlayerEventChannel> = None;
+    let mut spirc_exited_rx: Option<oneshot::Receiver<()>> = None;
     let mut connect_generation: u64 = 0;
+    let mut reconnect_deadline: Option<TokioInstant> = None;
+    let mut reconnect_attempts: u32 = 0;
+    let mut pending_resume_window: Option<(Vec<String>, usize)> = None;
+
     let cover_generation = Arc::new(AtomicU64::new(0));
     let mut current_live_duration_ms: u32 = 0;
     let mut live_position_ms: u32 = 0;
     let mut has_loaded_track = false;
+    let mut user_paused = false;
+    let mut eot_watchdog_deadline: Option<TokioInstant> = None;
+    let mut eot_expected_next_playing = false;
+    let mut volume_sync_deadline: Option<TokioInstant> = None;
+    let mut pending_sync_volume: Option<f32> = None;
+    let mut last_audio_cache_enforce_ms: u64 = 0;
     let mut bootstrap_tracks: Vec<QueuedSpotifyTrack> = Vec::new();
-    let mut manual_queue: VecDeque<QueuedSpotifyTrack> = VecDeque::new();
+    let mut queue_ctrl = PlaybackQueueController::default();
 
     // Phase 3 Web API Catalog & Phase 4 LRCLIB Lyrics Coordinator State
     let catalog_generation = Arc::new(AtomicU64::new(0));
@@ -643,8 +877,17 @@ async fn run_coordinator(
     let (checked_like_tx, mut checked_like_rx) = mpsc::channel::<CheckedLikedOutcome>(8);
     let (lyrics_tx, mut lyrics_rx) = mpsc::channel::<LyricsFetchOutcome>(4);
 
-    // Push real initial disk cache usage on startup.
-    push_cache_usage_ui(&app_weak, cache.limit_mb(), cache.measure_usage());
+    // Measure disk cache usage off the coordinator loop on startup.
+    {
+        let cache_cl = cache.clone();
+        let app_cl = app_weak.clone();
+        let limit_mb = cache.limit_mb();
+        tokio::spawn(async move {
+            if let Ok(usage) = tokio::task::spawn_blocking(move || cache_cl.measure_usage()).await {
+                push_cache_usage_ui(&app_cl, limit_mb, usage);
+            }
+        });
+    }
 
     loop {
         tokio::select! {
@@ -874,6 +1117,15 @@ async fn run_coordinator(
                             engine.shutdown();
                         }
                         player_events = None;
+                        spirc_exited_rx = None;
+                        reconnect_deadline = None;
+                        reconnect_attempts = 0;
+                        pending_resume_window = None;
+                        eot_watchdog_deadline = None;
+                        eot_expected_next_playing = false;
+                        user_paused = false;
+                        volume_sync_deadline = None;
+                        pending_sync_volume = None;
 
                         if let Some(prev_session) = active_session.take() {
                             let cache_cl = cache.clone();
@@ -885,15 +1137,15 @@ async fn run_coordinator(
                         current_live_duration_ms = 0;
                         live_position_ms = 0;
                         bootstrap_tracks.clear();
-                        manual_queue.clear();
+                        queue_ctrl.clear();
                         known_liked_uris.clear();
                         known_liked_complete = false;
                         if let Ok(mut guard) = in_flight_covers.lock() {
                             guard.clear();
                         }
 
-                        emit_ui_update(&app_weak, &ui_updates, UiUpdate::LiveQueueUpdated(Vec::new()));
-                        emit_ui_update(&app_weak, &ui_updates, UiUpdate::CatalogCleared);
+                        emit_ui_update(&app_weak, &ui_updates, &ui_dispatch_scheduled, UiUpdate::LiveQueueUpdated(Vec::new()));
+                        emit_ui_update(&app_weak, &ui_updates, &ui_dispatch_scheduled, UiUpdate::CatalogCleared);
                         push_connect_status_ui(
                             &app_weak,
                             false,
@@ -925,19 +1177,26 @@ async fn run_coordinator(
                     CoreCommand::SaveConfig(cfg) => {
                         current_config = cfg.sanitized();
                         let cfg_to_save = current_config.clone();
-                        if let Err(err) = tokio::task::spawn_blocking(move || cfg_to_save.save())
-                            .await
-                            .map_err(|e| e.to_string())
-                            .and_then(|r| r.map_err(|e| e.to_string()))
-                        {
-                            tracing::warn!(error = %err, "failed to save config.toml");
-                        }
+                        tokio::spawn(async move {
+                            if let Err(err) = tokio::task::spawn_blocking(move || cfg_to_save.save())
+                                .await
+                                .map_err(|e| e.to_string())
+                                .and_then(|r| r.map_err(|e| e.to_string()))
+                            {
+                                tracing::warn!(error = %err, "failed to save config.toml");
+                            }
+                        });
                     }
                     CoreCommand::PlaybackPlay => {
+                        user_paused = false;
+                        eot_watchdog_deadline = None;
                         if let Some(engine) = player_engine.as_ref() {
                             let res = if !has_loaded_track && !bootstrap_tracks.is_empty() {
-                                let uris = bootstrap_tracks.iter().map(|t| t.uri.clone()).collect();
-                                engine.load_tracks(uris, 0)
+                                let uris: Vec<String> =
+                                    bootstrap_tracks.iter().map(|t| t.uri.clone()).collect();
+                                let (win, start) =
+                                    queue_ctrl.set_context(uris, 0, MAX_PLAYBACK_WINDOW);
+                                engine.load_tracks(win, start)
                             } else if !has_loaded_track {
                                 engine.transfer_here()
                             } else {
@@ -949,6 +1208,9 @@ async fn run_coordinator(
                         }
                     }
                     CoreCommand::PlaybackPause => {
+                        user_paused = true;
+                        eot_watchdog_deadline = None;
+                        eot_expected_next_playing = false;
                         if let Some(engine) = player_engine.as_ref()
                             && let Err(err) = engine.pause()
                         {
@@ -956,13 +1218,23 @@ async fn run_coordinator(
                         }
                     }
                     CoreCommand::PlaybackTogglePlay => {
+                        eot_watchdog_deadline = None;
                         if let Some(engine) = player_engine.as_ref() {
                             let res = if !has_loaded_track && !bootstrap_tracks.is_empty() {
-                                let uris = bootstrap_tracks.iter().map(|t| t.uri.clone()).collect();
-                                engine.load_tracks(uris, 0)
+                                user_paused = false;
+                                let uris: Vec<String> =
+                                    bootstrap_tracks.iter().map(|t| t.uri.clone()).collect();
+                                let (win, start) =
+                                    queue_ctrl.set_context(uris, 0, MAX_PLAYBACK_WINDOW);
+                                engine.load_tracks(win, start)
                             } else if !has_loaded_track {
+                                user_paused = false;
                                 engine.transfer_here()
                             } else {
+                                user_paused = !user_paused;
+                                if user_paused {
+                                    eot_expected_next_playing = false;
+                                }
                                 engine.play_pause()
                             };
                             if let Err(err) = res {
@@ -971,19 +1243,42 @@ async fn run_coordinator(
                         }
                     }
                     CoreCommand::PlaybackNext => {
+                        user_paused = false;
+                        eot_expected_next_playing = true;
                         if let Some(engine) = player_engine.as_ref() {
-                            if let Some(next) = manual_queue.pop_front() {
-                                let snapshot: Vec<QueuedSpotifyTrack> = manual_queue.iter().cloned().collect();
-                                emit_ui_update(&app_weak, &ui_updates, UiUpdate::LiveQueueUpdated(snapshot));
-                                if let Err(err) = engine.play_uri(&ParsedSpotifyUri::Track(next.uri)) {
-                                    push_status_banner(&app_weak, format!("Next track error: {err}"));
+                            if queue_ctrl.has_manual_queue() {
+                                if let Some((win, start, queue_snap)) =
+                                    queue_ctrl.advance_next(MAX_PLAYBACK_WINDOW, true)
+                                {
+                                    if let Some(snapshot) = queue_snap {
+                                        emit_ui_update(
+                                            &app_weak,
+                                            &ui_updates,
+                                            &ui_dispatch_scheduled,
+                                            UiUpdate::LiveQueueUpdated(snapshot),
+                                        );
+                                    }
+                                    if let Err(err) = engine.load_tracks(win, start) {
+                                        push_status_banner(&app_weak, format!("Next track error: {err}"));
+                                    }
                                 }
-                            } else if let Err(err) = engine.next() {
-                                push_status_banner(&app_weak, format!("Next track error: {err}"));
+                            } else {
+                                match engine.next() {
+                                    Ok(()) => {
+                                        // Guard against reaching the 250-track Spirc window boundary on manual Next.
+                                        eot_watchdog_deadline =
+                                            Some(TokioInstant::now() + Duration::from_millis(1200));
+                                    }
+                                    Err(err) => {
+                                        push_status_banner(&app_weak, format!("Next track error: {err}"));
+                                    }
+                                }
                             }
                         }
                     }
                     CoreCommand::PlaybackPrev => {
+                        user_paused = false;
+                        eot_watchdog_deadline = None;
                         if let Some(engine) = player_engine.as_ref()
                             && let Err(err) = engine.prev()
                         {
@@ -991,6 +1286,7 @@ async fn run_coordinator(
                         }
                     }
                     CoreCommand::PlaybackSeekFraction(frac) => {
+                        eot_watchdog_deadline = None;
                         if let Some(engine) = player_engine.as_ref()
                             && current_live_duration_ms > 0
                         {
@@ -1002,6 +1298,7 @@ async fn run_coordinator(
                         }
                     }
                     CoreCommand::PlaybackSeekMs(pos_ms) => {
+                        eot_watchdog_deadline = None;
                         if let Some(engine) = player_engine.as_ref()
                             && let Err(err) = engine.seek_ms(pos_ms)
                         {
@@ -1009,6 +1306,7 @@ async fn run_coordinator(
                         }
                     }
                     CoreCommand::PlaybackSeekRelativeMs(delta_ms) => {
+                        eot_watchdog_deadline = None;
                         if let Some(engine) = player_engine.as_ref() {
                             let max_ms = i64::from(current_live_duration_ms);
                             let target = if max_ms > 0 {
@@ -1024,13 +1322,17 @@ async fn run_coordinator(
                     CoreCommand::PlaybackSetVolume(vol) => {
                         let clamped = if vol.is_finite() { vol.clamp(0.0, 1.0) } else { 0.78 };
                         current_config.volume = clamped;
-                        if let Some(engine) = player_engine.as_ref()
-                            && let Err(err) = engine.set_volume(clamped)
-                        {
-                            tracing::debug!(error = %err, "failed to update librespot volume");
+                        if let Some(engine) = player_engine.as_ref() {
+                            // Apply locally to DSP mixer immediately (0ms), debounce remote Connect sync.
+                            engine.set_local_volume(clamped);
+                            pending_sync_volume = Some(clamped);
+                            volume_sync_deadline = Some(
+                                TokioInstant::now() + Duration::from_millis(VOLUME_SYNC_DEBOUNCE_MS),
+                            );
                         }
                     }
                     CoreCommand::PlaybackSetShuffle(enabled) => {
+                        queue_ctrl.set_shuffle(enabled);
                         if let Some(engine) = player_engine.as_ref()
                             && let Err(err) = engine.set_shuffle(enabled)
                         {
@@ -1038,6 +1340,7 @@ async fn run_coordinator(
                         }
                     }
                     CoreCommand::PlaybackSetRepeatMode(mode) => {
+                        queue_ctrl.set_repeat_mode(mode);
                         if let Some(engine) = player_engine.as_ref()
                             && let Err(err) = engine.set_repeat_mode(mode)
                         {
@@ -1054,6 +1357,12 @@ async fn run_coordinator(
                                 "Lunatify is music-only (podcasts are not supported)",
                             );
                             continue;
+                        }
+                        user_paused = false;
+                        eot_watchdog_deadline = None;
+                        eot_expected_next_playing = true;
+                        if let ParsedSpotifyUri::Track(ref uri) = parsed {
+                            queue_ctrl.set_single_track(uri.clone());
                         }
                         if let Some(engine) = player_engine.as_ref() {
                             if let Err(err) = engine.play_uri(&parsed) {
@@ -1088,17 +1397,29 @@ async fn run_coordinator(
                             push_status_banner(&app_weak, "No playable music tracks in selection");
                             continue;
                         }
+                        user_paused = false;
+                        eot_watchdog_deadline = None;
+                        eot_expected_next_playing = true;
                         let (window_uris, window_start) =
-                            slice_playback_window(filtered, mapped_start, MAX_PLAYBACK_WINDOW);
+                            queue_ctrl.set_context(filtered, mapped_start, MAX_PLAYBACK_WINDOW);
                         if let Some(engine) = player_engine.as_ref() {
-                            if let Err(err) = engine.load_tracks(window_uris, window_start) {
+                            if let Err(err) = engine.load_tracks(window_uris.clone(), window_start) {
+                                if engine.is_session_invalid() {
+                                    pending_resume_window = Some((window_uris, window_start));
+                                    reconnect_deadline = Some(TokioInstant::now());
+                                }
                                 push_status_banner(&app_weak, format!("Playback error: {err}"));
                             }
                         } else if active_session.is_some() {
-                            push_status_banner(
-                                &app_weak,
-                                "Open Settings and click Authorize Audio (or pick Lunatify (PC) in Spotify Connect) to stream",
-                            );
+                            pending_resume_window = Some((window_uris, window_start));
+                            if reconnect_deadline.is_some() {
+                                push_status_banner(&app_weak, "Reconnecting audio engine...");
+                            } else {
+                                push_status_banner(
+                                    &app_weak,
+                                    "Open Settings and click Authorize Audio (or pick Lunatify (PC) in Spotify Connect) to stream",
+                                );
+                            }
                         } else {
                             push_status_banner(
                                 &app_weak,
@@ -1116,16 +1437,23 @@ async fn run_coordinator(
                         }
                     }
                     CoreCommand::QueueAddUri(track) => {
-                        manual_queue.push_back(track);
-                        let snapshot: Vec<QueuedSpotifyTrack> = manual_queue.iter().cloned().collect();
-                        emit_ui_update(&app_weak, &ui_updates, UiUpdate::LiveQueueUpdated(snapshot));
+                        let snapshot = queue_ctrl.push_queue(track);
+                        emit_ui_update(
+                            &app_weak,
+                            &ui_updates,
+                            &ui_dispatch_scheduled,
+                            UiUpdate::LiveQueueUpdated(snapshot),
+                        );
                         push_status_banner(&app_weak, "Added track to Queue");
                     }
                     CoreCommand::QueueRemoveAt(idx) => {
-                        if idx < manual_queue.len() {
-                            let _ = manual_queue.remove(idx);
-                            let snapshot: Vec<QueuedSpotifyTrack> = manual_queue.iter().cloned().collect();
-                            emit_ui_update(&app_weak, &ui_updates, UiUpdate::LiveQueueUpdated(snapshot));
+                        if let Some(snapshot) = queue_ctrl.remove_queue(idx) {
+                            emit_ui_update(
+                                &app_weak,
+                                &ui_updates,
+                                &ui_dispatch_scheduled,
+                                UiUpdate::LiveQueueUpdated(snapshot),
+                            );
                         }
                     }
                     CoreCommand::RefreshCatalog => {
@@ -1136,7 +1464,7 @@ async fn run_coordinator(
                             handle.abort();
                         }
                         let cat_gen = catalog_generation.fetch_add(1, Ordering::Relaxed) + 1;
-                        emit_ui_update(&app_weak, &ui_updates, UiUpdate::CatalogLoading(true));
+                        emit_ui_update(&app_weak, &ui_updates, &ui_dispatch_scheduled, UiUpdate::CatalogLoading(true));
                         active_catalog_task = Some(spawn_catalog_sync(
                             session.client.clone(),
                             session.profile.user_id.clone(),
@@ -1155,7 +1483,7 @@ async fn run_coordinator(
                         if let Some(handle) = active_playlist_task.take() {
                             handle.abort();
                         }
-                        emit_ui_update(&app_weak, &ui_updates, UiUpdate::PlaylistLoading(true));
+                        emit_ui_update(&app_weak, &ui_updates, &ui_dispatch_scheduled, UiUpdate::PlaylistLoading(true));
                         let client_cl = session.client.clone();
                         let liked_cl = known_liked_uris.clone();
                         let liked_complete = known_liked_complete;
@@ -1234,7 +1562,7 @@ async fn run_coordinator(
                         if let Some(prev) = active_search_task.take() {
                             prev.abort();
                         }
-                        emit_ui_update(&app_weak, &ui_updates, UiUpdate::SearchLoading(true));
+                        emit_ui_update(&app_weak, &ui_updates, &ui_dispatch_scheduled, UiUpdate::SearchLoading(true));
                         let client_cl = session.client.clone();
                         let liked_cl = known_liked_uris.clone();
                         let tx_cl = search_tx.clone();
@@ -1254,7 +1582,7 @@ async fn run_coordinator(
                         if let Some(prev) = active_search_task.take() {
                             prev.abort();
                         }
-                        emit_ui_update(&app_weak, &ui_updates, UiUpdate::SearchLoading(false));
+                        emit_ui_update(&app_weak, &ui_updates, &ui_dispatch_scheduled, UiUpdate::SearchLoading(false));
                     }
                     CoreCommand::SetTrackLiked { uri, liked } => {
                         let Some(session) = active_session.as_ref() else {
@@ -1299,6 +1627,7 @@ async fn run_coordinator(
                             let cache_cl = cache.clone();
                             let app_cl = app_weak.clone();
                             let updates_cl = ui_updates.clone();
+                            let sched_cl = ui_dispatch_scheduled.clone();
                             let cat_gen_ref = catalog_generation.clone();
                             let refresh_ts = last_usage_refresh_ms.clone();
 
@@ -1321,6 +1650,7 @@ async fn run_coordinator(
                                     emit_ui_update(
                                         &app_cl,
                                         &updates_cl,
+                                        &sched_cl,
                                         UiUpdate::CoverDecoded {
                                             url,
                                             width,
@@ -1353,39 +1683,52 @@ async fn run_coordinator(
                         }
                     }
                     CoreCommand::SetCacheLimitMb(limit_mb) => {
+                        let clamped = limit_mb.clamp(100, 2048);
+                        current_config.cache_limit_mb = clamped;
                         let cache_cl = cache.clone();
-                        match tokio::task::spawn_blocking(move || cache_cl.set_limit_mb(limit_mb)).await {
-                            Ok(Ok(usage)) => {
-                                current_config.cache_limit_mb = cache.limit_mb();
-                                let cfg_save = current_config.clone();
-                                let _ = tokio::task::spawn_blocking(move || cfg_save.save()).await;
-                                push_cache_usage_ui(&app_weak, cache.limit_mb(), usage);
+                        let cfg_save = current_config.clone();
+                        let app_cl = app_weak.clone();
+                        tokio::spawn(async move {
+                            match tokio::task::spawn_blocking(move || {
+                                let usage = cache_cl.set_limit_mb(clamped)?;
+                                let _ = cfg_save.save();
+                                Ok::<(i32, CacheUsage), std::io::Error>((cache_cl.limit_mb(), usage))
+                            })
+                            .await
+                            {
+                                Ok(Ok((new_limit, usage))) => {
+                                    push_cache_usage_ui(&app_cl, new_limit, usage);
+                                }
+                                Ok(Err(err)) => {
+                                    push_status_banner(&app_cl, format!("Cache resize error: {err}"));
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "cache resize join error");
+                                }
                             }
-                            Ok(Err(err)) => {
-                                push_status_banner(&app_weak, format!("Cache resize error: {err}"));
-                            }
-                            Err(err) => {
-                                tracing::warn!(error = %err, "cache resize join error");
-                            }
-                        }
+                        });
                     }
                     CoreCommand::ClearCache => {
                         let cache_cl = cache.clone();
-                        match tokio::task::spawn_blocking(move || cache_cl.clear_all()).await {
-                            Ok(Ok(usage)) => {
-                                push_cache_usage_ui(&app_weak, cache.limit_mb(), usage);
-                                push_status_banner(
-                                    &app_weak,
-                                    format!("Cache cleared ({} MB active)", usage.total_mb_rounded()),
-                                );
+                        let app_cl = app_weak.clone();
+                        let limit_mb = cache.limit_mb();
+                        tokio::spawn(async move {
+                            match tokio::task::spawn_blocking(move || cache_cl.clear_all()).await {
+                                Ok(Ok(usage)) => {
+                                    push_cache_usage_ui(&app_cl, limit_mb, usage);
+                                    push_status_banner(
+                                        &app_cl,
+                                        format!("Cache cleared ({} MB active)", usage.total_mb_rounded()),
+                                    );
+                                }
+                                Ok(Err(err)) => {
+                                    push_status_banner(&app_cl, format!("Clear cache error: {err}"));
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "clear cache join error");
+                                }
                             }
-                            Ok(Err(err)) => {
-                                push_status_banner(&app_weak, format!("Clear cache error: {err}"));
-                            }
-                            Err(err) => {
-                                tracing::warn!(error = %err, "clear cache join error");
-                            }
-                        }
+                        });
                     }
                     CoreCommand::Shutdown => {
                         if let Some(handle) = active_catalog_task.take() {
@@ -1446,6 +1789,9 @@ async fn run_coordinator(
                             old_engine.shutdown();
                         }
                         player_events = None;
+                        spirc_exited_rx = None;
+                        reconnect_deadline = None;
+                        reconnect_attempts = 0;
                         has_loaded_track = false;
                         connect_generation = connect_generation.wrapping_add(1);
 
@@ -1453,7 +1799,7 @@ async fn run_coordinator(
                             handle.abort();
                         }
                         let cat_gen = catalog_generation.fetch_add(1, Ordering::Relaxed) + 1;
-                        emit_ui_update(&app_weak, &ui_updates, UiUpdate::CatalogLoading(true));
+                        emit_ui_update(&app_weak, &ui_updates, &ui_dispatch_scheduled, UiUpdate::CatalogLoading(true));
                         active_catalog_task = Some(spawn_catalog_sync(
                             session.client.clone(),
                             session.profile.user_id.clone(),
@@ -1586,7 +1932,7 @@ async fn run_coordinator(
 
                 if !cat_outcome.from_cache && cat_outcome.is_final {
                     active_catalog_task = None;
-                    emit_ui_update(&app_weak, &ui_updates, UiUpdate::CatalogLoading(false));
+                    emit_ui_update(&app_weak, &ui_updates, &ui_dispatch_scheduled, UiUpdate::CatalogLoading(false));
                     if !cat_outcome.snapshot.partial_warnings.is_empty() {
                         let first_warn = &cat_outcome.snapshot.partial_warnings[0];
                         push_status_banner(&app_weak, format!("Catalog synced with partial warning: {first_warn}"));
@@ -1612,6 +1958,7 @@ async fn run_coordinator(
                 emit_ui_update(
                     &app_weak,
                     &ui_updates,
+                    &ui_dispatch_scheduled,
                     UiUpdate::CatalogLoaded(cat_outcome.snapshot),
                 );
             }
@@ -1628,11 +1975,12 @@ async fn run_coordinator(
                         }
                         if batch.is_done {
                             active_playlist_task = None;
-                            emit_ui_update(&app_weak, &ui_updates, UiUpdate::PlaylistLoading(false));
+                            emit_ui_update(&app_weak, &ui_updates, &ui_dispatch_scheduled, UiUpdate::PlaylistLoading(false));
                         }
                         emit_ui_update(
                             &app_weak,
                             &ui_updates,
+                            &ui_dispatch_scheduled,
                             UiUpdate::PlaylistTracksPage {
                                 playlist_uri: pl_outcome.playlist_uri,
                                 tracks: batch.tracks,
@@ -1644,7 +1992,7 @@ async fn run_coordinator(
                     }
                     PlaylistStreamEvent::Error(err) => {
                         active_playlist_task = None;
-                        emit_ui_update(&app_weak, &ui_updates, UiUpdate::PlaylistLoading(false));
+                        emit_ui_update(&app_weak, &ui_updates, &ui_dispatch_scheduled, UiUpdate::PlaylistLoading(false));
                         push_status_banner(&app_weak, err.user_message());
                     }
                 }
@@ -1663,6 +2011,7 @@ async fn run_coordinator(
                         emit_ui_update(
                             &app_weak,
                             &ui_updates,
+                            &ui_dispatch_scheduled,
                             UiUpdate::AlbumTracksLoaded {
                                 album_uri: alb_outcome.album_uri,
                                 tracks,
@@ -1679,7 +2028,7 @@ async fn run_coordinator(
                     continue;
                 }
                 active_search_task = None;
-                emit_ui_update(&app_weak, &ui_updates, UiUpdate::SearchLoading(false));
+                emit_ui_update(&app_weak, &ui_updates, &ui_dispatch_scheduled, UiUpdate::SearchLoading(false));
                 match search_outcome.result {
                     Ok(tracks) => {
                         for tr in &tracks {
@@ -1690,6 +2039,7 @@ async fn run_coordinator(
                         emit_ui_update(
                             &app_weak,
                             &ui_updates,
+                            &ui_dispatch_scheduled,
                             UiUpdate::SearchResults {
                                 query: search_outcome.query,
                                 tracks,
@@ -1702,6 +2052,7 @@ async fn run_coordinator(
                         emit_ui_update(
                             &app_weak,
                             &ui_updates,
+                            &ui_dispatch_scheduled,
                             UiUpdate::SearchResults {
                                 query: search_outcome.query,
                                 tracks: Vec::new(),
@@ -1733,6 +2084,7 @@ async fn run_coordinator(
                         emit_ui_update(
                             &app_weak,
                             &ui_updates,
+                            &ui_dispatch_scheduled,
                             UiUpdate::TrackLikeUpdated {
                                 uri: like_outcome.uri,
                                 liked: reverted,
@@ -1752,6 +2104,7 @@ async fn run_coordinator(
                     emit_ui_update(
                         &app_weak,
                         &ui_updates,
+                        &ui_dispatch_scheduled,
                         UiUpdate::TrackLikeUpdated {
                             uri,
                             liked,
@@ -1782,6 +2135,7 @@ async fn run_coordinator(
                         emit_ui_update(
                             &app_weak,
                             &ui_updates,
+                            &ui_dispatch_scheduled,
                             UiUpdate::LyricsLoaded {
                                 track_uri: lrc_outcome.track_uri,
                                 lyrics: track_lyrics,
@@ -1792,6 +2146,7 @@ async fn run_coordinator(
                         emit_ui_update(
                             &app_weak,
                             &ui_updates,
+                            &ui_dispatch_scheduled,
                             UiUpdate::LyricsUnavailable {
                                 track_uri: lrc_outcome.track_uri,
                                 message: "Lyrics not available for this track".to_owned(),
@@ -1802,6 +2157,7 @@ async fn run_coordinator(
                         emit_ui_update(
                             &app_weak,
                             &ui_updates,
+                            &ui_dispatch_scheduled,
                             UiUpdate::LyricsUnavailable {
                                 track_uri: lrc_outcome.track_uri,
                                 message: format!("Lyrics lookup failed ({err})"),
@@ -1824,6 +2180,9 @@ async fn run_coordinator(
                             old_engine.shutdown();
                         }
                         player_events = None;
+                        spirc_exited_rx = None;
+                        reconnect_deadline = None;
+                        reconnect_attempts = 0;
                         has_loaded_track = false;
                         connect_generation = connect_generation.wrapping_add(1);
                         let dev_id = player::ensure_device_id(&current_config.device_id);
@@ -1894,6 +2253,9 @@ async fn run_coordinator(
                             old_engine.shutdown();
                         }
                         player_events = None;
+                        spirc_exited_rx = None;
+                        reconnect_deadline = None;
+                        reconnect_attempts = 0;
                         has_loaded_track = false;
                         connect_generation = connect_generation.wrapping_add(1);
                         let dev_id = player::ensure_device_id(&current_config.device_id);
@@ -1932,18 +2294,20 @@ async fn run_coordinator(
             }
             Some(connect_outcome) = connect_rx.recv() => {
                 if connect_outcome.generation != connect_generation {
-                    if let Ok((engine, _)) = connect_outcome.result {
+                    if let Ok((engine, _, _)) = connect_outcome.result {
                         engine.shutdown();
                     }
                     continue;
                 }
                 match connect_outcome.result {
-                    Ok((engine, events)) => {
+                    Ok((engine, events, exit_rx)) => {
                         stop_zeroconf(&mut zeroconf_discovery);
                         if let Some(cancel) = playback_auth_cancel.take() {
                             let _ = cancel.send(());
                         }
                         playback_auth_generation = playback_auth_generation.wrapping_add(1);
+                        reconnect_deadline = None;
+                        reconnect_attempts = 0;
 
                         if let Some(reusable) = engine.reusable_credentials() {
                             let playback_store_cl = playback_store.clone();
@@ -1958,33 +2322,78 @@ async fn run_coordinator(
                         if current_config.device_id != dev_id {
                             current_config.device_id = dev_id;
                             let cfg_save = current_config.clone();
-                            let _ = tokio::task::spawn_blocking(move || cfg_save.save()).await;
+                            tokio::spawn(async move {
+                                let _ = tokio::task::spawn_blocking(move || cfg_save.save()).await;
+                            });
                         }
                         player_engine = Some(engine);
                         player_events = Some(events);
+                        spirc_exited_rx = Some(exit_rx);
+
+                        let resuming = pending_resume_window.take();
                         push_connect_status_ui(
                             &app_weak,
                             true,
-                            false,
+                            resuming.is_some(),
                             "Connect: Lunatify (PC)",
-                            Some("Spotify Connect ready: Lunatify (PC)".to_owned()),
+                            Some(if resuming.is_some() {
+                                "Audio engine reconnected: resuming playback".to_owned()
+                            } else {
+                                "Spotify Connect ready: Lunatify (PC)".to_owned()
+                            }),
                         );
                         push_playback_auth_ui(
                             &app_weak,
                             PlaybackAuthUiState::Ready,
                             "Lunatify (PC) ready • Saved in Windows Credential Manager",
                         );
+
+                        if let Some((win, start)) = resuming
+                            && let Some(eng) = player_engine.as_ref()
+                        {
+                            user_paused = false;
+                            eot_expected_next_playing = true;
+                            if let Err(err) = eng.load_tracks(win, start) {
+                                tracing::warn!(error = %err, "failed to resume playback after reconnect");
+                            }
+                        }
                     }
                     Err(err) => {
                         tracing::error!(source = ?connect_outcome.source, error = %err, "librespot connect startup failed");
-                        if connect_outcome.source == ConnectSource::Stored {
+                        let err_str = err.to_string();
+                        let is_auth_rejection = matches!(
+                            err,
+                            PlayerEngineError::Connect {
+                                premium_required: true,
+                                ..
+                            }
+                        ) || err_str.contains("INVALID_CREDENTIALS")
+                            || err_str.contains("BadCredentials");
+
+                        if connect_outcome.source == ConnectSource::Stored && !is_auth_rejection && active_session.is_some() && reconnect_attempts < MAX_AUTO_RECONNECT_ATTEMPTS {
+                            let delay = reconnect_backoff(reconnect_attempts);
+                            reconnect_attempts += 1;
+                            reconnect_deadline = Some(TokioInstant::now() + delay);
+                            push_connect_status_ui(
+                                &app_weak,
+                                false,
+                                false,
+                                "Audio: Retrying...",
+                                Some(format!(
+                                    "Audio connection interrupted; retrying in {}s...",
+                                    delay.as_secs()
+                                )),
+                            );
+                            continue;
+                        }
+
+                        if connect_outcome.source == ConnectSource::Stored && is_auth_rejection {
                             let _ = auth::clear_playback_creds(playback_store.clone()).await;
                         }
                         let _ = ensure_zeroconf_running(
                             &mut zeroconf_discovery,
                             &current_config.device_id,
                         );
-                        let err_str = err.to_string();
                         let msg = match &err {
                             PlayerEngineError::Connect { premium_required: true, .. } => {
                                 "Spotify Premium is required for audio streaming.".to_owned()
@@ -2014,6 +2423,151 @@ async fn run_coordinator(
                     }
                 }
             }
+            _ = async {
+                match spirc_exited_rx.as_mut() {
+                    Some(rx) => {
+                        let _ = rx.await;
+                    }
+                    None => std::future::pending().await,
+                }
+            } => {
+                spirc_exited_rx = None;
+                tracing::warn!("Spotify Connect Spirc task exited unexpectedly; scheduling automatic reconnect");
+                if let Some(dead_engine) = player_engine.take() {
+                    dead_engine.shutdown();
+                }
+                player_events = None;
+                eot_watchdog_deadline = None;
+                if !user_paused && pending_resume_window.is_none() {
+                    if let Some((win, start, queue_snap)) =
+                        queue_ctrl.advance_next(MAX_PLAYBACK_WINDOW, false)
+                    {
+                        if let Some(snapshot) = queue_snap {
+                            emit_ui_update(
+                                &app_weak,
+                                &ui_updates,
+                                &ui_dispatch_scheduled,
+                                UiUpdate::LiveQueueUpdated(snapshot),
+                            );
+                        }
+                        pending_resume_window = Some((win, start));
+                    } else if let Some(cur_win) = queue_ctrl.current_window(MAX_PLAYBACK_WINDOW) {
+                        pending_resume_window = Some(cur_win);
+                    }
+                }
+                if active_session.is_some() {
+                    let delay = reconnect_backoff(reconnect_attempts);
+                    reconnect_attempts += 1;
+                    reconnect_deadline = Some(TokioInstant::now() + delay);
+                    push_connect_status_ui(
+                        &app_weak,
+                        false,
+                        false,
+                        "Audio: Reconnecting...",
+                        Some("Spotify Connect session dropped; reconnecting...".to_owned()),
+                    );
+                }
+            }
+            _ = async {
+                match reconnect_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                reconnect_deadline = None;
+                if active_session.is_none() || player_engine.is_some() {
+                    continue;
+                }
+                match auth::load_playback_creds(playback_store.clone()).await {
+                    Ok(Some(saved_creds)) => {
+                        connect_generation = connect_generation.wrapping_add(1);
+                        let dev_id = player::ensure_device_id(&current_config.device_id);
+                        current_config.device_id = dev_id.clone();
+                        spawn_engine_start(
+                            saved_creds,
+                            ConnectSource::Stored,
+                            dev_id,
+                            current_config.volume,
+                            cache.clone(),
+                            connect_generation,
+                            connect_tx.clone(),
+                        );
+                    }
+                    _ => {
+                        let _ = ensure_zeroconf_running(
+                            &mut zeroconf_discovery,
+                            &current_config.device_id,
+                        );
+                        push_connect_status_ui(
+                            &app_weak,
+                            false,
+                            false,
+                            "Pair: Lunatify (PC)",
+                            Some("Reconnect failed: click Authorize Audio in Settings".to_owned()),
+                        );
+                    }
+                }
+            }
+            _ = async {
+                match eot_watchdog_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                eot_watchdog_deadline = None;
+                if user_paused {
+                    continue;
+                }
+                if let Some((win, start, queue_snap)) =
+                    queue_ctrl.advance_next(MAX_PLAYBACK_WINDOW, false)
+                {
+                    if let Some(snapshot) = queue_snap {
+                        emit_ui_update(
+                            &app_weak,
+                            &ui_updates,
+                            &ui_dispatch_scheduled,
+                            UiUpdate::LiveQueueUpdated(snapshot),
+                        );
+                    }
+                    if let Some(engine) = player_engine.as_ref() {
+                        tracing::info!(
+                            track_count = win.len(),
+                            start_index = start,
+                            "EndOfTrack watchdog advancing playback to next track"
+                        );
+                        eot_expected_next_playing = true;
+                        if let Err(err) = engine.load_tracks_with_flush(win.clone(), start, false) {
+                            tracing::warn!(error = %err, "watchdog load_tracks failed; triggering Spirc reconnect");
+                            pending_resume_window = Some((win, start));
+                            if let Some(dead) = player_engine.take() {
+                                dead.shutdown();
+                            }
+                            player_events = None;
+                            spirc_exited_rx = None;
+                            reconnect_deadline = Some(TokioInstant::now());
+                        }
+                    } else if active_session.is_some() {
+                        pending_resume_window = Some((win, start));
+                        if reconnect_deadline.is_none() {
+                            reconnect_deadline = Some(TokioInstant::now());
+                        }
+                    }
+                }
+            }
+            _ = async {
+                match volume_sync_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                volume_sync_deadline = None;
+                if let Some(vol) = pending_sync_volume.take()
+                    && let Some(engine) = player_engine.as_ref()
+                    && let Err(err) = engine.sync_connect_volume(vol)
+                {
+                    tracing::debug!(error = %err, "failed to sync debounced librespot volume");
+                }
+            }
             maybe_event = async {
                 match player_events.as_mut() {
                     Some(rx) => rx.recv().await,
@@ -2039,12 +2593,15 @@ async fn run_coordinator(
                         }
 
                         has_loaded_track = true;
+                        eot_watchdog_deadline = None;
                         current_live_duration_ms = info.duration_ms;
                         live_position_ms = 0;
+                        queue_ctrl.sync_playing_uri(&info.uri);
 
                         emit_ui_update(
                             &app_weak,
                             &ui_updates,
+                            &ui_dispatch_scheduled,
                             UiUpdate::LiveTrackChanged { info: info.clone() },
                         );
 
@@ -2057,6 +2614,7 @@ async fn run_coordinator(
                         emit_ui_update(
                             &app_weak,
                             &ui_updates,
+                            &ui_dispatch_scheduled,
                             UiUpdate::LyricsLoading {
                                 track_uri: info.uri.clone(),
                             },
@@ -2097,18 +2655,22 @@ async fn run_coordinator(
                             });
                         }
 
-                        // Enforce audio disk cache limit and update UI breakdown.
-                        let cache_cl = cache.clone();
-                        let app_cl = app_weak.clone();
-                        let limit_mb = cache.limit_mb();
-                        tokio::spawn(async move {
-                            if let Ok(Ok(usage)) =
-                                tokio::task::spawn_blocking(move || cache_cl.enforce_audio_limit())
-                                    .await
-                            {
-                                push_cache_usage_ui(&app_cl, limit_mb, usage);
-                            }
-                        });
+                        // Throttle audio disk cache pruning to at most once per minute so song transitions stay snappy.
+                        let now_ms = now_epoch_ms();
+                        if now_ms.saturating_sub(last_audio_cache_enforce_ms) >= AUDIO_CACHE_ENFORCE_THROTTLE_MS {
+                            last_audio_cache_enforce_ms = now_ms;
+                            let cache_cl = cache.clone();
+                            let app_cl = app_weak.clone();
+                            let limit_mb = cache.limit_mb();
+                            tokio::spawn(async move {
+                                if let Ok(Ok(usage)) =
+                                    tokio::task::spawn_blocking(move || cache_cl.enforce_audio_limit())
+                                        .await
+                                {
+                                    push_cache_usage_ui(&app_cl, limit_mb, usage);
+                                }
+                            });
+                        }
 
                         // Async fetch + decode high-resolution cover art for active player with generation guard.
                         if let Some(cover_url) = info.cover_url {
@@ -2118,7 +2680,6 @@ async fn run_coordinator(
                             let cache_cl = cache.clone();
                             let app_cl = app_weak.clone();
                             let mini_cl = mini_weak.clone();
-                            let limit_mb = cache.limit_mb();
                             tokio::spawn(async move {
                                 if let Some((w, h, rgba)) =
                                     player::fetch_and_decode_cover(&http_cl, &cache_cl, &cover_url)
@@ -2127,11 +2688,6 @@ async fn run_coordinator(
                                     if gen_ref.load(Ordering::Relaxed) != expected_gen {
                                         return;
                                     }
-                                    let usage = tokio::task::spawn_blocking(move || {
-                                        cache_cl.measure_usage()
-                                    })
-                                    .await
-                                    .ok();
                                     let _ = slint::invoke_from_event_loop(move || {
                                         if gen_ref.load(Ordering::Relaxed) != expected_gen {
                                             return;
@@ -2144,13 +2700,6 @@ async fn run_coordinator(
                                             let mut tr = app.get_current_track();
                                             tr.cover = img.clone();
                                             app.set_current_track(tr);
-                                            if let Some(u) = usage {
-                                                app.set_cache_limit_mb(limit_mb);
-                                                app.set_cache_used_mb(u.total_mb_rounded());
-                                                app.set_cache_breakdown_text(
-                                                    u.breakdown_text().into(),
-                                                );
-                                            }
                                         }
                                         if let Some(mini) = mini_cl.upgrade() {
                                             let mut mtr = mini.get_current_track();
@@ -2167,9 +2716,16 @@ async fn run_coordinator(
                     | PlayerEvent::PositionCorrection { position_ms, .. }
                     | PlayerEvent::Seeked { position_ms, .. } => {
                         live_position_ms = position_ms;
+                        eot_watchdog_deadline = None;
+                        eot_expected_next_playing = false;
+                        user_paused = false;
+                        if let Some(engine) = player_engine.as_ref() {
+                            engine.mark_active();
+                        }
                         emit_ui_update(
                             &app_weak,
                             &ui_updates,
+                            &ui_dispatch_scheduled,
                             UiUpdate::LivePositionTick {
                                 position_ms,
                                 duration_ms: current_live_duration_ms,
@@ -2180,9 +2736,21 @@ async fn run_coordinator(
                     }
                     PlayerEvent::Paused { position_ms, .. } => {
                         live_position_ms = position_ms;
+                        // Defeat librespot's stale `connect_state.is_playing() == false` race on EndOfTrack:
+                        // if Spirc auto-loaded the next track paused right after track end while the user
+                        // did not pause, resume it immediately once.
+                        if eot_expected_next_playing && !user_paused && position_ms <= 2500 {
+                            eot_expected_next_playing = false;
+                            if let Some(engine) = player_engine.as_ref() {
+                                tracing::info!("auto-resuming next track loaded paused after EndOfTrack");
+                                let _ = engine.play();
+                                continue;
+                            }
+                        }
                         emit_ui_update(
                             &app_weak,
                             &ui_updates,
+                            &ui_dispatch_scheduled,
                             UiUpdate::LivePositionTick {
                                 position_ms,
                                 duration_ms: current_live_duration_ms,
@@ -2192,10 +2760,14 @@ async fn run_coordinator(
                         );
                     }
                     PlayerEvent::Stopped { .. } => {
+                        let ended_near_tail = !user_paused
+                            && current_live_duration_ms > 5_000
+                            && live_position_ms.saturating_add(3_500) >= current_live_duration_ms;
                         live_position_ms = 0;
                         emit_ui_update(
                             &app_weak,
                             &ui_updates,
+                            &ui_dispatch_scheduled,
                             UiUpdate::LivePositionTick {
                                 position_ms: 0,
                                 duration_ms: current_live_duration_ms,
@@ -2203,6 +2775,10 @@ async fn run_coordinator(
                                 stopped: true,
                             },
                         );
+                        if ended_near_tail && eot_watchdog_deadline.is_none() {
+                            eot_watchdog_deadline =
+                                Some(TokioInstant::now() + Duration::from_millis(600));
+                        }
                     }
                     PlayerEvent::VolumeChanged { volume } => {
                         let norm = player::volume_u16_to_f32(volume);
@@ -2215,6 +2791,7 @@ async fn run_coordinator(
                         });
                     }
                     PlayerEvent::ShuffleChanged { shuffle } => {
+                        queue_ctrl.set_shuffle(shuffle);
                         let app_cl = app_weak.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(app) = app_cl.upgrade() {
@@ -2230,6 +2807,7 @@ async fn run_coordinator(
                         } else {
                             0
                         };
+                        queue_ctrl.set_repeat_mode(mode);
                         let app_cl = app_weak.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(app) = app_cl.upgrade() {
@@ -2238,16 +2816,48 @@ async fn run_coordinator(
                         });
                     }
                     PlayerEvent::EndOfTrack { .. } => {
-                        if let Some(next) = manual_queue.pop_front()
-                            && let Some(engine) = player_engine.as_ref()
-                        {
-                            let snapshot: Vec<QueuedSpotifyTrack> = manual_queue.iter().cloned().collect();
-                            emit_ui_update(&app_weak, &ui_updates, UiUpdate::LiveQueueUpdated(snapshot));
-                            let _ = engine.play_uri(&ParsedSpotifyUri::Track(next.uri));
+                        if queue_ctrl.has_manual_queue() {
+                            if let Some((win, start, queue_snap)) =
+                                queue_ctrl.advance_next(MAX_PLAYBACK_WINDOW, false)
+                            {
+                                if let Some(snapshot) = queue_snap {
+                                    emit_ui_update(
+                                        &app_weak,
+                                        &ui_updates,
+                                        &ui_dispatch_scheduled,
+                                        UiUpdate::LiveQueueUpdated(snapshot),
+                                    );
+                                }
+                                if let Some(engine) = player_engine.as_ref() {
+                                    eot_expected_next_playing = !user_paused;
+                                    let _ = engine.load_tracks_with_flush(win, start, false);
+                                }
+                            }
+                        } else if !user_paused {
+                            // Let Spirc's native gapless transition run first; recover cleanly if it stalls.
+                            eot_expected_next_playing = true;
+                            eot_watchdog_deadline =
+                                Some(TokioInstant::now() + Duration::from_millis(EOT_WATCHDOG_MS));
                         }
                     }
                     PlayerEvent::Unavailable { .. } => {
-                        push_status_banner(&app_weak, "Track unavailable for streaming");
+                        push_status_banner(&app_weak, "Track unavailable; skipping to next");
+                        if !user_paused && eot_watchdog_deadline.is_none() {
+                            eot_expected_next_playing = true;
+                            eot_watchdog_deadline = Some(
+                                TokioInstant::now() + Duration::from_millis(UNAVAILABLE_WATCHDOG_MS),
+                            );
+                        }
+                    }
+                    PlayerEvent::SessionConnected { .. } => {
+                        if let Some(engine) = player_engine.as_ref() {
+                            engine.mark_active();
+                        }
+                    }
+                    PlayerEvent::SessionDisconnected { .. } => {
+                        if let Some(engine) = player_engine.as_ref() {
+                            engine.mark_inactive();
+                        }
                     }
                     _ => {}
                 }
@@ -2259,6 +2869,17 @@ async fn run_coordinator(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_queued(uri: &str) -> QueuedSpotifyTrack {
+        QueuedSpotifyTrack {
+            uri: uri.to_owned(),
+            title: uri.to_owned(),
+            artist: "Artist".to_owned(),
+            album: "Album".to_owned(),
+            duration_secs: 180,
+            cover_url: None,
+        }
+    }
 
     #[test]
     fn slice_playback_window_keeps_small_lists_and_windows_large_playlists() {
@@ -2277,5 +2898,70 @@ mod tests {
         assert_eq!(tail_slice.len(), 250);
         assert_eq!(tail_slice[tail_idx], "spotify:track:t995");
         assert_eq!(tail_idx, 245);
+    }
+
+    #[test]
+    fn queue_controller_advances_across_window_boundary_and_preserves_playlist_after_manual_queue() {
+        let mut ctrl = PlaybackQueueController::default();
+        let full: Vec<String> = (0..600).map(|i| format!("spotify:track:pl{i}")).collect();
+
+        // Start right at the edge of the first 250-track Spirc window.
+        let (win0, start0) = ctrl.set_context(full.clone(), 249, 250);
+        assert_eq!(win0[start0], "spotify:track:pl249");
+
+        // Enqueue a manual track: popping it must keep remaining playlist tracks behind it.
+        let snap = ctrl.push_queue(sample_queued("spotify:track:queued1"));
+        assert_eq!(snap.len(), 1);
+        let (q_win, q_start, q_snap) = ctrl
+            .advance_next(250, false)
+            .expect("manual queue pop should return combined window");
+        assert_eq!(q_start, 0);
+        assert_eq!(q_win[0], "spotify:track:queued1");
+        assert_eq!(q_win[1], "spotify:track:pl250");
+        assert_eq!(q_snap.expect("queue snapshot").len(), 0);
+
+        // Next advance continues seamlessly past track 250 into the rest of the 600-track playlist.
+        let (next_win, next_start, _) = ctrl
+            .advance_next(250, false)
+            .expect("should slide window to track 250");
+        assert_eq!(next_win[next_start], "spotify:track:pl250");
+        assert_eq!(next_win[next_start + 1], "spotify:track:pl251");
+    }
+
+    #[test]
+    fn queue_controller_handles_repeat_modes_and_end_of_playlist() {
+        let mut ctrl = PlaybackQueueController::default();
+        let list = vec![
+            "spotify:track:a".to_owned(),
+            "spotify:track:b".to_owned(),
+        ];
+        ctrl.set_context(list, 1, 250);
+
+        // Repeat Off at last track stops cleanly.
+        ctrl.set_repeat_mode(0);
+        assert!(ctrl.advance_next(250, false).is_none());
+
+        // Repeat One replays current track on natural EndOfTrack, but skips on explicit Next.
+        ctrl.set_repeat_mode(2);
+        let (rep_win, rep_idx, _) = ctrl.advance_next(250, false).expect("repeat one");
+        assert_eq!(rep_win[rep_idx], "spotify:track:b");
+
+        // Repeat All wraps back to index 0.
+        ctrl.set_repeat_mode(1);
+        let (wrap_win, wrap_idx, _) = ctrl.advance_next(250, false).expect("repeat context wrap");
+        assert_eq!(wrap_win[wrap_idx], "spotify:track:a");
+    }
+
+    #[test]
+    fn queue_controller_shuffle_advances_to_distinct_track() {
+        let mut ctrl = PlaybackQueueController::default();
+        let list: Vec<String> = (0..12).map(|i| format!("spotify:track:s{i}")).collect();
+        ctrl.set_context(list, 0, 250);
+        ctrl.set_shuffle(true);
+
+        let (win1, idx1, _) = ctrl.advance_next(250, false).expect("first shuffle");
+        assert_ne!(win1[idx1], "spotify:track:s0");
+        let (win2, idx2, _) = ctrl.advance_next(250, false).expect("second shuffle");
+        assert_ne!(win2[idx2], win1[idx1]);
     }
 }

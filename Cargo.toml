@@ -22,6 +22,8 @@ librespot-connect = "0.8.0"
 librespot-metadata = "0.8.0"
 librespot-discovery = "0.8.0"
 librespot-protocol = "0.8.0"
+rodio = { version = "0.21", default-features = false, features = ["playback"] }
+cpal = "0.16"
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
 souvlaki = "0.9.3"

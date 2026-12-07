@@ -8,6 +8,120 @@ import {
     IconHeart,
 } from "icons.slint";
 
+export component MarqueeText inherits Rectangle {
+    in property <string> text;
+    in property <color> text-color: Theme.fg;
+    in property <length> font-size: 13px;
+    in property <int> font-weight: 600;
+    in property <color> fade-color: Theme.bg;
+    in property <length> gap: 36px;
+    in property <float> speed-px-per-sec: 28.0;
+    in property <float> dwell-secs: 2.2;
+
+    min-width: 0px;
+    preferred-width: 0px;
+    horizontal-stretch: 1;
+    clip: true;
+    background: transparent;
+    height: Math.max(measure.preferred-height, root.font-size * 1.35);
+
+    // Unconstrained hidden Text measures natural single-line width without causing layout loops.
+    measure := Text {
+        x: 0px;
+        y: 0px;
+        text: root.text;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        opacity: 0;
+    }
+
+    property <length> text-w: measure.preferred-width;
+    property <bool> overflows: root.width > 0px && root.text-w > root.width + 2px;
+    property <length> loop-span: root.text-w + root.gap;
+    property <float> glide-secs: Math.max(0.5, (root.loop-span / 1px) / Math.max(10.0, root.speed-px-per-sec));
+    property <float> cycle-secs: root.dwell-secs + root.glide-secs;
+
+    // Reset phase cleanly to x = 0 with start dwell whenever the text changes.
+    property <duration> origin-tick: 0ms;
+    changed text => {
+        root.origin-tick = animation-tick();
+    }
+
+    // Subscribe to animation-tick() only when text actually overflows (0% CPU when text fits).
+    property <float> elapsed-secs: root.overflows
+        ? Math.max(0.0, (animation-tick() - root.origin-tick) / 1s)
+        : 0.0;
+    property <float> phase-secs: root.overflows && root.cycle-secs > 0.0
+        ? Math.mod(root.elapsed-secs, root.cycle-secs)
+        : 0.0;
+    property <length> scroll-x: root.overflows && root.phase-secs > root.dwell-secs
+        ? -((root.phase-secs - root.dwell-secs) * root.speed-px-per-sec * 1px)
+        : 0px;
+
+    if !root.overflows : Text {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: root.text-color;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    if root.overflows : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: transparent;
+
+        Text {
+            x: root.scroll-x;
+            y: 0px;
+            width: root.text-w;
+            height: 100%;
+            text: root.text;
+            color: root.text-color;
+            font-size: root.font-size;
+            font-weight: root.font-weight;
+            vertical-alignment: center;
+        }
+
+        Text {
+            x: root.scroll-x + root.loop-span;
+            y: 0px;
+            width: root.text-w;
+            height: 100%;
+            text: root.text;
+            color: root.text-color;
+            font-size: root.font-size;
+            font-weight: root.font-weight;
+            vertical-alignment: center;
+        }
+
+        // Left edge fade only while scrolling so resting text starts razor-sharp.
+        if root.scroll-x < -1px : Rectangle {
+            x: 0px;
+            y: 0px;
+            width: 14px;
+            height: 100%;
+            background: @linear-gradient(90deg, root.fade-color 0%, transparent 100%);
+        }
+
+        // Right edge fade so overflowing characters dissolve cleanly.
+        Rectangle {
+            x: parent.width - 16px;
+            y: 0px;
+            width: 16px;
+            height: 100%;
+            background: @linear-gradient(90deg, transparent 0%, root.fade-color 100%);
+        }
+    }
+}
+
 export component BorderedPill inherits Rectangle {
     in property <bool> active: false;
     in property <length> corner-radius: Theme.radius-pill;

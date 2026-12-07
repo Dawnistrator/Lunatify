@@ -4165,6 +4165,7 @@ name = "lunatify"
 version = "1.1.0"
 dependencies = [
  "anyhow",
+ "cpal",
  "directories",
  "futures-util",
  "global-hotkey",
@@ -4177,6 +4178,7 @@ dependencies = [
  "librespot-playback",
  "librespot-protocol",
  "reqwest",
+ "rodio",
  "rspotify",
  "serde",
  "serde_json",

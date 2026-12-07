@@ -40,6 +40,7 @@ import {
     IconRestore,
 } from "icons.slint";
 import {
+    MarqueeText,
     BorderedPill,
     IconCircleButton,
     CoverArtFrame,
@@ -52,6 +53,7 @@ export { Theme, TrackItem, PlaylistItem, AlbumItem, LyricLine, ArtistItem }
 
 export component AppWindow inherits Window {
     title: "Lunatify";
+    icon: @image-url("../assets/icons/lunatify-256.png");
     preferred-width: 1280px;
     preferred-height: 760px;
     min-width: 980px;
@@ -1224,18 +1226,20 @@ export component AppWindow inherits Window {
 
                                     VerticalLayout {
                                         spacing: 4px;
-                                        Text {
+                                        horizontal-stretch: 1;
+                                        MarqueeText {
                                             text: root.current-track.title;
-                                            color: Theme.fg;
+                                            text-color: Theme.fg;
                                             font-size: 18px;
                                             font-weight: 700;
-                                            overflow: elide;
+                                            fade-color: Theme.bg;
                                         }
-                                        Text {
+                                        MarqueeText {
                                             text: root.current-track.artist + "  •  " + root.current-track.album;
-                                            color: Theme.fg-muted;
+                                            text-color: Theme.fg-muted;
                                             font-size: 12px;
-                                            overflow: elide;
+                                            font-weight: 500;
+                                            fade-color: Theme.bg;
                                         }
                                     }
 
@@ -2552,18 +2556,20 @@ export component AppWindow inherits Window {
                                     VerticalLayout {
                                         alignment: center;
                                         horizontal-stretch: 1;
-                                        Text {
+                                        spacing: 1px;
+                                        MarqueeText {
                                             text: root.current-track.title;
-                                            color: Theme.fg;
+                                            text-color: Theme.fg;
                                             font-size: 12px;
                                             font-weight: 700;
-                                            overflow: elide;
+                                            fade-color: Theme.surface;
                                         }
-                                        Text {
+                                        MarqueeText {
                                             text: root.current-track.artist;
-                                            color: Theme.fg-muted;
+                                            text-color: Theme.fg-muted;
                                             font-size: 10px;
-                                            overflow: elide;
+                                            font-weight: 500;
+                                            fade-color: Theme.surface;
                                         }
                                     }
                                 }
@@ -2686,19 +2692,19 @@ export component AppWindow inherits Window {
                             alignment: center;
                             spacing: 2px;
                             horizontal-stretch: 1;
-                            Text {
+                            MarqueeText {
                                 text: root.current-track.title;
-                                color: Theme.fg;
+                                text-color: Theme.fg;
                                 font-size: 13px;
                                 font-weight: 700;
-                                overflow: elide;
+                                fade-color: Theme.bg;
                             }
-                            Text {
+                            MarqueeText {
                                 text: root.current-track.artist;
-                                color: Theme.fg-muted;
+                                text-color: Theme.fg-muted;
                                 font-size: 12px;
                                 font-weight: 600;
-                                overflow: elide;
+                                fade-color: Theme.bg;
                             }
                         }
                     }
@@ -3797,6 +3803,7 @@ export component AppWindow inherits Window {
 
 export component MiniPlayerWindow inherits Window {
     title: "Lunatify Mini";
+    icon: @image-url("../assets/icons/lunatify-256.png");
     width: 380px;
     height: 154px;
     no-frame: true;
@@ -3877,19 +3884,20 @@ export component MiniPlayerWindow inherits Window {
                         spacing: 6px;
                         VerticalLayout {
                             horizontal-stretch: 1;
-                            Text {
+                            spacing: 1px;
+                            MarqueeText {
                                 text: root.current-track.title;
-                                color: Theme.fg;
+                                text-color: Theme.fg;
                                 font-size: 13px;
                                 font-weight: 700;
-                                overflow: elide;
+                                fade-color: Theme.bg;
                             }
-                            Text {
+                            MarqueeText {
                                 text: root.current-track.artist;
-                                color: Theme.fg-muted;
+                                text-color: Theme.fg-muted;
                                 font-size: 12px;
                                 font-weight: 600;
-                                overflow: elide;
+                                fade-color: Theme.bg;
                             }
                         }
 

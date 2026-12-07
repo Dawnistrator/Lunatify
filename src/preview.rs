@@ -396,3 +396,74 @@ pub fn render_all_previews(
     println!("RENDERED_PREVIEWS_OK: {}", out_dir.display());
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render_buffer(
+        platform: &PreviewPlatform,
+        adapter: &Rc<MinimalSoftwareWindow>,
+        window: &slint::Window,
+        width: u32,
+        height: u32,
+        advance: Duration,
+    ) -> Vec<u8> {
+        adapter.set_size(PhysicalSize::new(width, height));
+        window.dispatch_event(slint::platform::WindowEvent::Resized {
+            size: slint::LogicalSize::new(width as f32, height as f32),
+        });
+        platform.advance(advance);
+        slint::platform::update_timers_and_animations();
+        window.request_redraw();
+        let mut buf = vec![Rgb8Pixel { r: 0, g: 0, b: 0 }; (width * height) as usize];
+        adapter.draw_if_needed(|renderer| {
+            renderer.render(&mut buf, width as usize);
+        });
+        buf.into_iter().flat_map(|p| [p.r, p.g, p.b]).collect()
+    }
+
+    #[test]
+    fn marquee_scrolls_overflowing_text_and_keeps_short_text_static() {
+        let platform = Rc::new(PreviewPlatform::new());
+        struct Shared(Rc<PreviewPlatform>);
+        impl Platform for Shared {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+                self.0.create_window_adapter()
+            }
+            fn duration_since_start(&self) -> core::time::Duration {
+                self.0.duration_since_start()
+            }
+        }
+        let _ = slint::platform::set_platform(Box::new(Shared(platform.clone())));
+
+        let mini = MiniPlayerWindow::new().expect("create mini window");
+        let adapter = platform.take_latest().expect("mini adapter");
+        mini.global::<Theme>().set_theme_id(0);
+
+        // 1. Short text fits without overflowing -> pixels stay identical over time.
+        let short_track = TrackItem {
+            title: "Stay Away".into(),
+            artist: "ARMNHMR".into(),
+            ..Default::default()
+        };
+        mini.set_current_track(short_track);
+        let short_a = render_buffer(&platform, &adapter, mini.window(), 380, 154, Duration::from_millis(200));
+        let short_b = render_buffer(&platform, &adapter, mini.window(), 380, 154, Duration::from_millis(4000));
+        assert_eq!(short_a, short_b, "short title/artist should stay static");
+
+        // 2. Long text overflows -> stays static during 2.2s dwell, then scrolls smoothly.
+        let long_track = TrackItem {
+            title: "Stay Away (Extended Midnight VIP Mix)".into(),
+            artist: "ARMNHMR, Whales, Adalaide Adams".into(),
+            ..Default::default()
+        };
+        mini.set_current_track(long_track);
+        let long_dwell = render_buffer(&platform, &adapter, mini.window(), 380, 154, Duration::from_millis(200));
+        let long_scrolled = render_buffer(&platform, &adapter, mini.window(), 380, 154, Duration::from_millis(4000));
+        assert_ne!(
+            long_dwell, long_scrolled,
+            "overflowing title/artist should scroll smoothly after dwell"
+        );
+    }
+}

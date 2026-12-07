@@ -2,29 +2,27 @@
 setlocal
 cd /d "%~dp0"
 
-if /i "%~1"=="--debug" (
-    echo Building Lunatify (debug)...
-    cargo build
-    if errorlevel 1 (
-        echo Build failed.
-        pause
-        exit /b 1
-    )
-    start "" "target\debug\lunatify.exe"
-    exit /b 0
-)
-
+if /i "%~1"=="--debug" goto build_debug
 if /i "%~1"=="--rebuild" goto build_release
 if exist "target\release\lunatify.exe" goto launch_release
 
 :build_release
-echo Building Lunatify (release LTO)...
+echo Building Lunatify release binary...
 cargo build --release
-if errorlevel 1 (
-    echo Release build failed.
-    pause
-    exit /b 1
-)
+if errorlevel 1 goto build_failed
 
 :launch_release
-start "" "target\release\lunatify.exe"
+start "" "%~dp0target\release\lunatify.exe"
+exit /b 0
+
+:build_debug
+echo Building Lunatify debug binary...
+cargo build
+if errorlevel 1 goto build_failed
+start "" "%~dp0target\debug\lunatify.exe"
+exit /b 0
+
+:build_failed
+echo Build failed.
+pause
+exit /b 1

@@ -1,6 +1,9 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::Duration;
 
+use cpal::traits::{DeviceTrait, HostTrait};
 use librespot_connect::{
     ConnectConfig, LoadRequest, LoadRequestOptions, PlayingTrack, Spirc,
 };
@@ -9,18 +12,157 @@ use librespot_core::config::DeviceType;
 use librespot_core::{Session, SessionConfig};
 use librespot_discovery::Discovery;
 use librespot_metadata::audio::{AudioItem, UniqueFields};
-use librespot_playback::audio_backend;
+use librespot_playback::audio_backend::{Sink, SinkError, SinkResult};
 use librespot_playback::config::{
-    AudioFormat, Bitrate, NormalisationMethod, NormalisationType, PlayerConfig,
+    Bitrate, NormalisationMethod, NormalisationType, PlayerConfig,
 };
+use librespot_playback::convert::Converter;
+use librespot_playback::decoder::AudioPacket;
 use librespot_playback::mixer::{self, Mixer, MixerConfig};
 use librespot_playback::player::{Player, PlayerEventChannel};
+use librespot_playback::{NUM_CHANNELS, SAMPLE_RATE};
 use librespot_protocol::authentication::AuthenticationType;
 use thiserror::Error;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::cache::CacheManager;
+
+/// Low-latency Rodio WASAPI audio sink replacing librespot's stock `RodioSink`.
+///
+/// Key improvements over librespot's built-in `RodioSink`:
+/// - `stop()` pauses immediately instead of blocking up to ~1s inside `sleep_until_end()`.
+/// - `flush_flag` immediately clears stale buffered audio (~10ms) on explicit seek/skip/track clicks
+///   while leaving natural gapless end-of-track transitions untouched.
+/// - Lower backpressure depth (`MAX_QUEUED_CHUNKS = 10`, ~200ms) keeps volume/seek snappy.
+const MAX_QUEUED_CHUNKS: usize = 10;
+
+struct LowLatencyRodioSink {
+    rodio_sink: Option<rodio::Sink>,
+    _stream: Option<rodio::OutputStream>,
+    flush_flag: Arc<AtomicBool>,
+}
+
+impl LowLatencyRodioSink {
+    fn open(flush_flag: Arc<AtomicBool>) -> Self {
+        match create_low_latency_rodio_stream() {
+            Ok((sink, stream)) => Self {
+                rodio_sink: Some(sink),
+                _stream: Some(stream),
+                flush_flag,
+            },
+            Err(err) => {
+                tracing::error!(error = %err, "failed to initialize low-latency Rodio output stream");
+                Self {
+                    rodio_sink: None,
+                    _stream: None,
+                    flush_flag,
+                }
+            }
+        }
+    }
+
+    fn ensure_connected(&mut self) -> SinkResult<&rodio::Sink> {
+        if self.rodio_sink.is_none() {
+            match create_low_latency_rodio_stream() {
+                Ok((sink, stream)) => {
+                    self.rodio_sink = Some(sink);
+                    self._stream = Some(stream);
+                }
+                Err(err) => {
+                    return Err(SinkError::ConnectionRefused(err));
+                }
+            }
+        }
+        self.rodio_sink
+            .as_ref()
+            .ok_or_else(|| SinkError::NotConnected("audio sink unavailable".to_owned()))
+    }
+}
+
+fn create_low_latency_rodio_stream() -> Result<(rodio::Sink, rodio::OutputStream), String> {
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| "no default audio output device available".to_owned())?;
+
+    let default_config = device
+        .default_output_config()
+        .map_err(|e| format!("failed to query default output config: {e}"))?;
+    let chosen_config = device
+        .supported_output_configs()
+        .ok()
+        .and_then(|mut cfgs| {
+            cfgs.find(|c| c.channels() == NUM_CHANNELS as cpal::ChannelCount)
+                .and_then(|c| {
+                    c.try_with_sample_rate(cpal::SampleRate(SAMPLE_RATE))
+                        .or_else(|| c.try_with_sample_rate(default_config.sample_rate()))
+                })
+        })
+        .unwrap_or(default_config);
+
+    let mut stream = match rodio::OutputStreamBuilder::default()
+        .with_device(device.clone())
+        .with_config(&chosen_config.config())
+        .with_sample_format(cpal::SampleFormat::F32)
+        .open_stream()
+    {
+        Ok(exact) => exact,
+        Err(err) => {
+            tracing::debug!(error = %err, "exact 44.1kHz F32 stream unavailable; falling back to device default");
+            rodio::OutputStreamBuilder::from_device(device)
+                .map_err(|e| format!("failed to build fallback audio stream: {e}"))?
+                .open_stream_or_fallback()
+                .map_err(|e| format!("failed to open fallback audio stream: {e}"))?
+        }
+    };
+    stream.log_on_drop(false);
+    let sink = rodio::Sink::connect_new(stream.mixer());
+    Ok((sink, stream))
+}
+
+impl Sink for LowLatencyRodioSink {
+    fn start(&mut self) -> SinkResult<()> {
+        let sink = self.ensure_connected()?;
+        sink.play();
+        Ok(())
+    }
+
+    fn stop(&mut self) -> SinkResult<()> {
+        if let Some(sink) = self.rodio_sink.as_ref() {
+            // Pause immediately without blocking in `sleep_until_end()`.
+            sink.pause();
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
+        let samples = packet
+            .samples()
+            .map_err(|e| SinkError::OnWrite(e.to_string()))?;
+        let samples_f32: &[f32] = &converter.f64_to_f32(samples);
+        let source = rodio::buffer::SamplesBuffer::new(
+            NUM_CHANNELS as cpal::ChannelCount,
+            SAMPLE_RATE,
+            samples_f32,
+        );
+
+        let flush_flag = self.flush_flag.clone();
+        let flush_now = flush_flag.swap(false, Ordering::AcqRel);
+        let sink = self.ensure_connected()?;
+        if flush_now {
+            sink.clear();
+            sink.play();
+        }
+        sink.append(source);
+
+        while sink.len() > MAX_QUEUED_CHUNKS && !flush_flag.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedSpotifyUri {
@@ -217,16 +359,21 @@ pub struct SpotifyPlayerEngine {
     mixer: Arc<dyn Mixer>,
     device_id: String,
     spirc_task: JoinHandle<()>,
+    activated: AtomicBool,
+    flush_flag: Arc<AtomicBool>,
 }
 
 impl SpotifyPlayerEngine {
     /// Connect to Spotify via `librespot` using verified playback or Zeroconf credentials.
+    ///
+    /// Returns the engine, live `PlayerEventChannel`, and a oneshot receiver that fires if the
+    /// background `Spirc` task terminates unexpectedly (for example, on dealer WebSocket drops).
     pub async fn start(
         credentials: Credentials,
         device_id: Option<String>,
         initial_volume: f32,
         cache: &CacheManager,
-    ) -> Result<(Self, PlayerEventChannel), PlayerEngineError> {
+    ) -> Result<(Self, PlayerEventChannel, oneshot::Receiver<()>), PlayerEngineError> {
         // Keep `SessionConfig::default().client_id` so librespot Login5 accepts playback credentials.
         let mut session_config = SessionConfig::default();
         if let Some(id) = device_id {
@@ -240,7 +387,9 @@ impl SpotifyPlayerEngine {
 
         let session = Session::new(session_config, Some(librespot_cache));
 
-        let backend = audio_backend::find(None).ok_or(PlayerEngineError::AudioBackendUnavailable)?;
+        if cpal::default_host().default_output_device().is_none() {
+            return Err(PlayerEngineError::AudioBackendUnavailable);
+        }
         let mixer_fn = mixer::find(None)
             .ok_or_else(|| PlayerEngineError::Mixer("no soft mixer available".to_owned()))?;
         let mixer = mixer_fn(MixerConfig::default())
@@ -258,11 +407,13 @@ impl SpotifyPlayerEngine {
             ..Default::default()
         };
 
+        let flush_flag = Arc::new(AtomicBool::new(false));
+        let sink_flush = flush_flag.clone();
         let player = Player::new(
             player_config,
             session.clone(),
             mixer.get_soft_volume(),
-            move || (backend)(None, AudioFormat::F32),
+            move || Box::new(LowLatencyRodioSink::open(sink_flush.clone())),
         );
         let events = player.get_player_event_channel();
 
@@ -291,7 +442,11 @@ impl SpotifyPlayerEngine {
             }
         })?;
 
-        let spirc_task = tokio::spawn(spirc_fut);
+        let (exit_tx, exit_rx) = oneshot::channel();
+        let spirc_task = tokio::spawn(async move {
+            spirc_fut.await;
+            let _ = exit_tx.send(());
+        });
 
         Ok((
             Self {
@@ -301,9 +456,42 @@ impl SpotifyPlayerEngine {
                 mixer,
                 device_id: persisted_device_id,
                 spirc_task,
+                activated: AtomicBool::new(false),
+                flush_flag,
             },
             events,
+            exit_rx,
         ))
+    }
+
+    /// Mark Spotify Connect as inactive (e.g. after `SessionDisconnected`) so the next load re-activates.
+    pub fn mark_inactive(&self) {
+        self.activated.store(false, Ordering::Release);
+    }
+
+    /// Mark Spotify Connect as active (e.g. when `SessionConnected` or remote playback arrives).
+    pub fn mark_active(&self) {
+        self.activated.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_session_invalid(&self) -> bool {
+        self.session.is_invalid()
+    }
+
+    fn ensure_activated(&self) -> Result<(), PlayerEngineError> {
+        if !self.activated.swap(true, Ordering::AcqRel)
+            && let Err(err) = self.spirc.activate()
+        {
+            self.activated.store(false, Ordering::Release);
+            return Err(PlayerEngineError::Command(err.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Request an immediate audio buffer flush (~10ms) before the next decoded packet plays.
+    pub fn flush_audio(&self) {
+        self.flush_flag.store(true, Ordering::Release);
     }
 
     #[must_use]
@@ -348,22 +536,31 @@ impl SpotifyPlayerEngine {
                 ));
             }
         };
-        self.spirc
-            .activate()
-            .map_err(|e| PlayerEngineError::Command(e.to_string()))?;
+        self.ensure_activated()?;
+        self.flush_audio();
         self.spirc
             .load(req)
             .map_err(|e| PlayerEngineError::Command(e.to_string()))
     }
 
     pub fn load_tracks(&self, uris: Vec<String>, start_index: usize) -> Result<(), PlayerEngineError> {
+        self.load_tracks_with_flush(uris, start_index, true)
+    }
+
+    pub fn load_tracks_with_flush(
+        &self,
+        uris: Vec<String>,
+        start_index: usize,
+        flush_audio: bool,
+    ) -> Result<(), PlayerEngineError> {
         if uris.is_empty() {
             return Err(PlayerEngineError::Command("no tracks to load".to_owned()));
         }
         let idx = start_index.min(uris.len().saturating_sub(1)) as u32;
-        self.spirc
-            .activate()
-            .map_err(|e| PlayerEngineError::Command(e.to_string()))?;
+        self.ensure_activated()?;
+        if flush_audio {
+            self.flush_audio();
+        }
         self.spirc
             .load(LoadRequest::from_tracks(
                 uris,
@@ -395,26 +592,35 @@ impl SpotifyPlayerEngine {
     }
 
     pub fn next(&self) -> Result<(), PlayerEngineError> {
+        self.flush_audio();
         self.spirc
             .next()
             .map_err(|e| PlayerEngineError::Command(e.to_string()))
     }
 
     pub fn prev(&self) -> Result<(), PlayerEngineError> {
+        self.flush_audio();
         self.spirc
             .prev()
             .map_err(|e| PlayerEngineError::Command(e.to_string()))
     }
 
     pub fn seek_ms(&self, position_ms: u32) -> Result<(), PlayerEngineError> {
+        self.flush_audio();
         self.spirc
             .set_position_ms(position_ms)
             .map_err(|e| PlayerEngineError::Command(e.to_string()))
     }
 
-    pub fn set_volume(&self, volume: f32) -> Result<(), PlayerEngineError> {
+    /// Apply volume locally to the soft DSP mixer with zero network latency.
+    pub fn set_local_volume(&self, volume: f32) {
         let v = volume_f32_to_u16(volume);
         self.mixer.set_volume(v);
+    }
+
+    /// Synchronize debounced volume state to Spotify Connect (`Spirc`).
+    pub fn sync_connect_volume(&self, volume: f32) -> Result<(), PlayerEngineError> {
+        let v = volume_f32_to_u16(volume);
         self.spirc
             .set_volume(v)
             .map_err(|e| PlayerEngineError::Command(e.to_string()))

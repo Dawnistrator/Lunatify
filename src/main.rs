@@ -633,6 +633,7 @@ fn sync_desktop_now_playing(
     state: &AppState,
     app: &AppWindow,
     bridges: &mut Option<DesktopBridges>,
+    metadata_changed: bool,
     force_timeline: bool,
 ) {
     let Some(bridges) = bridges.as_mut() else {
@@ -640,48 +641,52 @@ fn sync_desktop_now_playing(
     };
 
     if app.get_live_playback_active() {
-        let cur = app.get_current_track();
-        let title = cur.title.to_string();
-        let artist = cur.artist.to_string();
-        let album = cur.album.to_string();
-        bridges.smtc.update_metadata(SmtcTrackMetadata {
-            title: title.clone(),
-            artist: artist.clone(),
-            album,
-            cover_url: state.active_live_cover_url.clone(),
-            duration_ms: state.live_duration_ms,
-        });
+        if metadata_changed || force_timeline {
+            let cur = app.get_current_track();
+            let title = cur.title.to_string();
+            let artist = cur.artist.to_string();
+            let album = cur.album.to_string();
+            bridges.smtc.update_metadata(SmtcTrackMetadata {
+                title: title.clone(),
+                artist: artist.clone(),
+                album,
+                cover_url: state.active_live_cover_url.clone(),
+                duration_ms: state.live_duration_ms,
+            });
+            bridges
+                .tray
+                .update_now_playing(&title, &artist, state.live_is_playing);
+        }
         bridges.smtc.update_playback(
             state.live_is_playing,
             state.live_position_ms,
             state.live_stopped,
             force_timeline,
         );
-        bridges
-            .tray
-            .update_now_playing(&title, &artist, state.live_is_playing);
     } else if !state.is_live_catalog
         && let Some(seed) = state.seeds.get(state.preview_current_idx)
     {
-        let cover_url = format_local_cover_url(&state.covers_dir.join(seed.cover_file));
         let duration_ms = (seed.duration_secs.max(0) as u32) * 1000;
         let position_ms = (state.preview_elapsed_secs.max(0) as u32) * 1000;
-        bridges.smtc.update_metadata(SmtcTrackMetadata {
-            title: seed.title.to_owned(),
-            artist: seed.artist.to_owned(),
-            album: seed.album.to_owned(),
-            cover_url,
-            duration_ms,
-        });
+        if metadata_changed || force_timeline {
+            let cover_url = format_local_cover_url(&state.covers_dir.join(seed.cover_file));
+            bridges.smtc.update_metadata(SmtcTrackMetadata {
+                title: seed.title.to_owned(),
+                artist: seed.artist.to_owned(),
+                album: seed.album.to_owned(),
+                cover_url,
+                duration_ms,
+            });
+            bridges
+                .tray
+                .update_now_playing(seed.title, seed.artist, state.preview_is_playing);
+        }
         bridges.smtc.update_playback(
             state.preview_is_playing,
             position_ms,
             false,
             force_timeline,
         );
-        bridges
-            .tray
-            .update_now_playing(seed.title, seed.artist, state.preview_is_playing);
     }
 }
 
@@ -693,6 +698,7 @@ fn show_and_focus_main_window(app: &AppWindow, state: &mut AppState) {
     });
     let theme_id = app.global::<Theme>().get_theme_id();
     win_dwm::apply_window_chrome(app.window(), theme_id, app.get_is_maximized());
+    win_dwm::apply_window_icon(app.window());
     state.main_window_visible = true;
 }
 
@@ -1063,6 +1069,99 @@ fn sync_ui(app: &AppWindow, mini: &MiniPlayerWindow, state: &mut AppState) {
             mini.set_progress(0.0);
             mini.set_current_lyric("Ready to stream with Lunatify (PC)".into());
         }
+    }
+}
+
+/// Update only the 5 Cover Flow slots without rebuilding playlists, albums, artists, or track tables.
+fn sync_cover_flow_only(app: &AppWindow, state: &AppState) {
+    if state.is_live_catalog {
+        let len = state.home_tracks.len();
+        if len == 0 {
+            return;
+        }
+        let c = state.flow_center_idx % len;
+        app.set_flow_outer_left(state.track_to_ui(&state.home_tracks[wrap_idx(c, -2, len)]));
+        app.set_flow_inner_left(state.track_to_ui(&state.home_tracks[wrap_idx(c, -1, len)]));
+        app.set_flow_center(state.track_to_ui(&state.home_tracks[c]));
+        app.set_flow_inner_right(state.track_to_ui(&state.home_tracks[wrap_idx(c, 1, len)]));
+        app.set_flow_outer_right(state.track_to_ui(&state.home_tracks[wrap_idx(c, 2, len)]));
+    } else {
+        let len = state.preview_tracks.len();
+        if len == 0 {
+            return;
+        }
+        let c = state.flow_center_idx % len;
+        app.set_flow_outer_left(state.preview_tracks[wrap_idx(c, -2, len)].clone());
+        app.set_flow_inner_left(state.preview_tracks[wrap_idx(c, -1, len)].clone());
+        app.set_flow_center(state.preview_tracks[c].clone());
+        app.set_flow_inner_right(state.preview_tracks[wrap_idx(c, 1, len)].clone());
+        app.set_flow_outer_right(state.preview_tracks[wrap_idx(c, 2, len)].clone());
+    }
+}
+
+/// Rebuild only the Up Next queue model without touching other heavy UI lists.
+fn sync_queue_only(app: &AppWindow, state: &mut AppState) {
+    let queue_snapshot = state.live_queue.clone();
+    let queue_items: Vec<TrackItem> = queue_snapshot
+        .into_iter()
+        .map(|q| {
+            let cat = CatalogTrack {
+                uri: q.uri.clone(),
+                id: spotify_api::extract_track_id_from_uri(&q.uri)
+                    .unwrap_or("")
+                    .to_owned(),
+                title: q.title,
+                artist: q.artist,
+                album: q.album,
+                album_uri: None,
+                category: "Queued".to_owned(),
+                duration_secs: q.duration_secs,
+                cover_url: q.cover_url,
+                external_url: spotify_api::spotify_uri_to_web_url(&q.uri),
+                liked: state.liked_uris.contains(&q.uri),
+                source_recent: false,
+                source_top: false,
+                release_year: None,
+            };
+            let _ = state.intern_track(&cat);
+            state.track_to_ui(&cat)
+        })
+        .collect();
+    app.set_queue_tracks(ModelRc::new(VecModel::from(queue_items)));
+}
+
+/// Patch Like state in-place across visible rows, active track, mini-player, and queue
+/// without rebuilding thousands of rows or resetting scroll position.
+fn patch_track_like_in_ui(
+    app: &AppWindow,
+    mini: &MiniPlayerWindow,
+    state: &mut AppState,
+    uri: &str,
+    liked: bool,
+) {
+    let row_count = state.visible_tracks_model.row_count();
+    for row in 0..row_count {
+        if let Some(mut item) = state.visible_tracks_model.row_data(row)
+            && item.uri.as_str() == uri
+            && item.liked != liked
+        {
+            item.liked = liked;
+            state.visible_tracks_model.set_row_data(row, item);
+        }
+    }
+
+    let mut cur = app.get_current_track();
+    if cur.uri.as_str() == uri && cur.liked != liked {
+        cur.liked = liked;
+        app.set_current_track(cur);
+    }
+    let mut mcur = mini.get_current_track();
+    if mcur.uri.as_str() == uri && mcur.liked != liked {
+        mcur.liked = liked;
+        mini.set_current_track(mcur);
+    }
+    if state.live_queue.iter().any(|q| q.uri == uri) {
+        sync_queue_only(app, state);
     }
 }
 
@@ -1469,6 +1568,7 @@ fn run_interactive(
             let mut needs_cover_repaint = false;
             let mut needs_cover_fetch = false;
             let mut sync_desktop = false;
+            let mut desktop_metadata_changed = false;
             let mut force_desktop_timeline = false;
 
             {
@@ -1600,7 +1700,7 @@ fn run_interactive(
                             if let Some(err_msg) = error {
                                 app.set_status_banner(err_msg.into());
                             }
-                            needs_immediate_sync = true;
+                            patch_track_like_in_ui(&app, &mini, &mut st, &uri, liked);
                         }
                         UiUpdate::CoverDecoded {
                             url,
@@ -1675,6 +1775,7 @@ fn run_interactive(
                             mini.set_progress(0.0);
                             mini.set_current_lyric("Loading lyrics...".into());
                             sync_desktop = true;
+                            desktop_metadata_changed = true;
                             force_desktop_timeline = true;
                         }
                         UiUpdate::LivePositionTick {
@@ -1685,6 +1786,7 @@ fn run_interactive(
                         } => {
                             let state_changed =
                                 st.live_is_playing != is_playing || st.live_stopped != stopped;
+                            let prev_elapsed_secs = (st.live_position_ms / 1000) as i32;
                             st.live_position_ms = position_ms;
                             if duration_ms > 0 {
                                 st.live_duration_ms = duration_ms;
@@ -1700,13 +1802,19 @@ fn run_interactive(
                                 0.0
                             };
 
-                            app.set_is_playing(is_playing);
-                            app.set_elapsed_secs(elapsed_secs);
-                            app.set_elapsed_str(format_secs(elapsed_secs).into());
+                            if state_changed || app.get_is_playing() != is_playing {
+                                app.set_is_playing(is_playing);
+                            }
+                            if elapsed_secs != prev_elapsed_secs || state_changed {
+                                app.set_elapsed_secs(elapsed_secs);
+                                app.set_elapsed_str(format_secs(elapsed_secs).into());
+                            }
                             app.set_progress(progress);
 
-                            mini.set_is_playing(is_playing);
-                            mini.set_progress(progress);
+                            if app.get_mini_player_open() || state_changed {
+                                mini.set_is_playing(is_playing);
+                                mini.set_progress(progress);
+                            }
 
                             if st.live_lyrics_kind == Some(LyricsKind::Synced)
                                 && !st.live_lyrics.is_empty()
@@ -1798,7 +1906,7 @@ fn run_interactive(
                         }
                         UiUpdate::LiveQueueUpdated(queue) => {
                             st.live_queue = queue;
-                            needs_immediate_sync = true;
+                            sync_queue_only(&app, &mut st);
                         }
                     }
                 }
@@ -1818,6 +1926,7 @@ fn run_interactive(
                         &st,
                         &app,
                         &mut bridges.borrow_mut(),
+                        desktop_metadata_changed || needs_immediate_sync,
                         force_desktop_timeline,
                     );
                 }
@@ -1869,7 +1978,7 @@ fn run_interactive(
                             if !st.is_live_catalog {
                                 st.preview_is_playing = true;
                                 sync_ui(&app, &mini, &mut st);
-                                sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true);
+                                sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true, true);
                             }
                         }
                     }
@@ -1881,7 +1990,7 @@ fn run_interactive(
                             if !st.is_live_catalog {
                                 st.preview_is_playing = false;
                                 sync_ui(&app, &mini, &mut st);
-                                sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true);
+                                sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true, true);
                             }
                         }
                     }
@@ -1903,7 +2012,7 @@ fn run_interactive(
                                 let dur = st.preview_tracks[st.preview_current_idx].duration_secs;
                                 st.preview_elapsed_secs = ((ms / 1000) as i32).clamp(0, dur);
                                 sync_ui(&app, &mini, &mut st);
-                                sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true);
+                                sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true, true);
                             }
                         }
                     }
@@ -1918,7 +2027,7 @@ fn run_interactive(
                                 st.preview_elapsed_secs =
                                     st.preview_elapsed_secs.saturating_add(delta_secs).clamp(0, dur);
                                 sync_ui(&app, &mini, &mut st);
-                                sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true);
+                                sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true, true);
                             }
                         }
                     }
@@ -1966,13 +2075,28 @@ fn run_interactive(
                         .position(|t| st.track_id_by_uri.get(&t.uri) == Some(&id))
                     {
                         st.flow_center_idx = pos;
+                        sync_cover_flow_only(&app, &st);
+                    }
+                    // Optimistic UI feedback so track click feels instantaneous before librespot buffers.
+                    if let Some(tr_cat) = st.track_by_id.get(&id).cloned() {
+                        let ui_tr = st.track_to_ui(&tr_cat);
+                        app.set_current_track(ui_tr.clone());
+                        app.set_is_playing(true);
+                        app.set_elapsed_secs(0);
+                        app.set_elapsed_str("0:00".into());
+                        app.set_progress(0.0);
+                        if app.get_mini_player_open() {
+                            mini.set_current_track(ui_tr);
+                            mini.set_is_playing(true);
+                            mini.set_progress(0.0);
+                        }
                     }
                     play_live_track_by_id(&st, &core, active_nav, id);
                 } else {
                     select_preview_track_by_id(&mut st, id);
+                    sync_ui(&app, &mini, &mut st);
+                    sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true, true);
                 }
-                sync_ui(&app, &mini, &mut st);
-                sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true);
             }
         });
     }
@@ -1987,13 +2111,20 @@ fn run_interactive(
         app.on_toggle_play(move || {
             if let (Some(app), Some(mini)) = (app_weak.upgrade(), mini_weak.upgrade()) {
                 if app.get_connect_ready() {
+                    if app.get_live_playback_active() {
+                        let next_playing = !app.get_is_playing();
+                        app.set_is_playing(next_playing);
+                        if app.get_mini_player_open() {
+                            mini.set_is_playing(next_playing);
+                        }
+                    }
                     core.send(CoreCommand::PlaybackTogglePlay);
                 } else {
                     let mut st = state.borrow_mut();
                     if !st.is_live_catalog {
                         st.preview_is_playing = !st.preview_is_playing;
                         sync_ui(&app, &mini, &mut st);
-                        sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true);
+                        sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true, true);
                     } else {
                         app.set_status_banner(
                             "Open Settings and click Authorize Audio (or pair Lunatify (PC)) to stream".into(),
@@ -2028,7 +2159,7 @@ fn run_interactive(
                     if !st.is_live_catalog {
                         advance_preview_track(&mut st, 1);
                         sync_ui(&app, &mini, &mut st);
-                        sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true);
+                        sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true, true);
                         trigger_cover_flow_glide(&app, 1);
                     }
                 }
@@ -2064,7 +2195,7 @@ fn run_interactive(
                             true
                         };
                         sync_ui(&app, &mini, &mut st);
-                        sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true);
+                        sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true, true);
                         if glided {
                             trigger_cover_flow_glide(&app, -1);
                         }
@@ -2100,7 +2231,7 @@ fn run_interactive(
                         st.preview_elapsed_secs =
                             ((dur as f32) * frac.clamp(0.0, 1.0)).round() as i32;
                         sync_ui(&app, &mini, &mut st);
-                        sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true);
+                        sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true, true);
                     }
                 }
             }
@@ -2132,7 +2263,7 @@ fn run_interactive(
                     if !st.is_live_catalog {
                         st.preview_elapsed_secs = ms / 1000;
                         sync_ui(&app, &mini, &mut st);
-                        sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true);
+                        sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), true, true);
                     }
                 }
             }
@@ -2175,17 +2306,7 @@ fn run_interactive(
                     if let Some(uri) = target_uri {
                         let target_liked = !st.liked_uris.contains(&uri);
                         st.apply_like_state(&uri, target_liked);
-                        let mut cur = app.get_current_track();
-                        if cur.uri.as_str() == uri {
-                            cur.liked = target_liked;
-                            app.set_current_track(cur);
-                        }
-                        let mut mcur = mini.get_current_track();
-                        if mcur.uri.as_str() == uri {
-                            mcur.liked = target_liked;
-                            mini.set_current_track(mcur);
-                        }
-                        sync_ui(&app, &mini, &mut st);
+                        patch_track_like_in_ui(&app, &mini, &mut st, &uri, target_liked);
                         core.send(CoreCommand::SetTrackLiked {
                             uri,
                             liked: target_liked,
@@ -2213,13 +2334,7 @@ fn run_interactive(
                     if !uri.is_empty() {
                         let target_liked = !st.liked_uris.contains(&uri);
                         st.apply_like_state(&uri, target_liked);
-                        let mut cur = app.get_current_track();
-                        cur.liked = target_liked;
-                        app.set_current_track(cur);
-                        let mut mcur = mini.get_current_track();
-                        mcur.liked = target_liked;
-                        mini.set_current_track(mcur);
-                        sync_ui(&app, &mini, &mut st);
+                        patch_track_like_in_ui(&app, &mini, &mut st, &uri, target_liked);
                         core.send(CoreCommand::SetTrackLiked {
                             uri,
                             liked: target_liked,
@@ -2246,7 +2361,9 @@ fn run_interactive(
                 st.shuffle_on = !st.shuffle_on;
                 let next = st.shuffle_on;
                 app.set_shuffle_on(next);
-                sync_ui(&app, &mini, &mut st);
+                if !st.is_live_catalog {
+                    sync_ui(&app, &mini, &mut st);
+                }
                 if app.get_connect_ready() {
                     core.send(CoreCommand::PlaybackSetShuffle(next));
                 }
@@ -2264,7 +2381,9 @@ fn run_interactive(
                 st.repeat_mode = (st.repeat_mode + 1) % 3;
                 let mode = st.repeat_mode;
                 app.set_repeat_mode(mode);
-                sync_ui(&app, &mini, &mut st);
+                if !st.is_live_catalog {
+                    sync_ui(&app, &mini, &mut st);
+                }
                 if app.get_connect_ready() {
                     core.send(CoreCommand::PlaybackSetRepeatMode(mode));
                 }
@@ -2712,9 +2831,8 @@ fn run_interactive(
     {
         let state = state.clone();
         let app_weak = app.as_weak();
-        let mini_weak = mini.as_weak();
         app.on_step_cover_flow(move |dir| {
-            if let (Some(app), Some(mini)) = (app_weak.upgrade(), mini_weak.upgrade()) {
+            if let Some(app) = app_weak.upgrade() {
                 let mut st = state.borrow_mut();
                 let len = if st.is_live_catalog {
                     st.home_tracks.len()
@@ -2723,7 +2841,7 @@ fn run_interactive(
                 };
                 if len > 0 {
                     st.flow_center_idx = wrap_idx(st.flow_center_idx, dir as isize, len);
-                    sync_ui(&app, &mini, &mut st);
+                    sync_cover_flow_only(&app, &st);
                     trigger_cover_flow_glide(&app, dir);
                 }
             }
@@ -2752,16 +2870,23 @@ fn run_interactive(
                             start_index: pos,
                         });
                     }
+                    let dir = if st.flow_center_idx >= prev_center {
+                        1
+                    } else {
+                        -1
+                    };
+                    sync_cover_flow_only(&app, &st);
+                    trigger_cover_flow_glide(&app, dir);
                 } else {
                     select_preview_track_by_id(&mut st, id);
+                    let dir = if st.flow_center_idx >= prev_center {
+                        1
+                    } else {
+                        -1
+                    };
+                    sync_ui(&app, &mini, &mut st);
+                    trigger_cover_flow_glide(&app, dir);
                 }
-                let dir = if st.flow_center_idx >= prev_center {
-                    1
-                } else {
-                    -1
-                };
-                sync_ui(&app, &mini, &mut st);
-                trigger_cover_flow_glide(&app, dir);
             }
         });
     }
@@ -2882,9 +3007,19 @@ fn run_interactive(
                 let open = !app.get_mini_player_open();
                 app.set_mini_player_open(open);
                 if open {
+                    mini.set_current_track(app.get_current_track());
+                    mini.set_is_playing(app.get_is_playing());
+                    mini.set_progress(app.get_progress());
                     let _ = mini.show();
                     let theme_id = app.global::<Theme>().get_theme_id();
                     win_dwm::apply_window_chrome(mini.window(), theme_id, false);
+                    let _ = win_dwm::apply_window_icon(mini.window());
+                    let mini_icon_weak = mini.as_weak();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(m) = mini_icon_weak.upgrade() {
+                            let _ = win_dwm::apply_window_icon(m.window());
+                        }
+                    });
                 } else {
                     let _ = mini.hide();
                 }
@@ -3044,7 +3179,7 @@ fn run_interactive(
                     b.tray.set_enabled(tray);
                     b.hotkeys.apply_settings(media_keys, !smtc);
                 }
-                sync_desktop_now_playing(&st, &app, &mut bridges_guard, true);
+                sync_desktop_now_playing(&st, &app, &mut bridges_guard, true, true);
             }
         });
     }
@@ -3242,30 +3377,52 @@ fn run_interactive(
                 false
             };
             sync_ui(&app, &mini, &mut st);
-            sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), track_changed);
+            sync_desktop_now_playing(&st, &app, &mut bridges.borrow_mut(), track_changed, track_changed);
         });
     }
 
     app.show()?;
-    win_dwm::apply_window_chrome(
-        app.window(),
-        app.global::<Theme>().get_theme_id(),
-        app.get_is_maximized(),
-    );
 
-    // Initialize Windows SMTC, System Tray, and Global Hotkeys after the Win32 HWND is live.
+    // In Slint 1.19 + winit 0.30, the native Win32 HWND is created once the event loop resumes.
+    // Poll briefly from the UI event loop until the HWND is live, then bind DWM chrome, the
+    // multi-resolution taskbar icon (WM_SETICON ICON_BIG/ICON_SMALL), and Windows SMTC/Tray/Hotkeys.
+    let desktop_init_timer = Rc::new(Timer::default());
     {
-        let smtc = SmtcBridge::new(app.window(), desktop_actions.clone(), initial_smtc);
-        let tray = TrayBridge::new(desktop_actions.clone(), initial_tray);
-        let hotkeys = HotkeyBridge::new(
-            desktop_actions.clone(),
-            initial_media_keys,
-            !initial_smtc,
-        );
-        let mut bridges_guard = desktop_bridges.borrow_mut();
-        *bridges_guard = Some(DesktopBridges { smtc, tray, hotkeys });
-        let st = state.borrow();
-        sync_desktop_now_playing(&st, &app, &mut bridges_guard, true);
+        let init_timer_cl = desktop_init_timer.clone();
+        let app_weak = app.as_weak();
+        let state_cl = state.clone();
+        let bridges_cl = desktop_bridges.clone();
+        let actions_cl = desktop_actions.clone();
+        let attempts = Rc::new(std::cell::Cell::new(0u32));
+        desktop_init_timer.start(TimerMode::Repeated, Duration::from_millis(40), move || {
+            let Some(app) = app_weak.upgrade() else {
+                init_timer_cl.stop();
+                return;
+            };
+            let n = attempts.get() + 1;
+            attempts.set(n);
+            let icon_ready = win_dwm::apply_window_icon(app.window());
+            if !icon_ready && n < 25 {
+                return;
+            }
+            init_timer_cl.stop();
+            win_dwm::apply_window_chrome(
+                app.window(),
+                app.global::<Theme>().get_theme_id(),
+                app.get_is_maximized(),
+            );
+            let smtc = SmtcBridge::new(app.window(), actions_cl.clone(), initial_smtc);
+            let tray = TrayBridge::new(actions_cl.clone(), initial_tray);
+            let hotkeys = HotkeyBridge::new(
+                actions_cl.clone(),
+                initial_media_keys,
+                !initial_smtc,
+            );
+            let mut bridges_guard = bridges_cl.borrow_mut();
+            *bridges_guard = Some(DesktopBridges { smtc, tray, hotkeys });
+            let st = state_cl.borrow();
+            sync_desktop_now_playing(&st, &app, &mut bridges_guard, true, true);
+        });
     }
 
     slint::run_event_loop_until_quit()?;

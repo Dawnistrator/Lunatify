@@ -8,7 +8,7 @@ use souvlaki::{
 
 use crate::desktop::{DesktopAction, DesktopActionQueue};
 
-const TIMELINE_SYNC_INTERVAL: Duration = Duration::from_secs(1);
+const TIMELINE_SYNC_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmtcTrackMetadata {
