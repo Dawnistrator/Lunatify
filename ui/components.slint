@@ -122,6 +122,74 @@ export component MarqueeText inherits Rectangle {
     }
 }
 
+export component SlimScrollBar inherits Rectangle {
+    in-out property <length> content-y: 0px;
+    in property <length> content-height: 0px;
+    in property <length> viewport-height: 0px;
+    in property <bool> compact: false;
+    callback scrolled;
+
+    property <length> max-scroll: Math.max(0px, root.content-height - root.viewport-height);
+    property <bool> needs-scroll: root.viewport-height > 0px && root.max-scroll > 1px;
+    property <length> track-h: Math.max(1px, root.height - 4px);
+    property <length> thumb-h: root.needs-scroll
+        ? Math.max(28px, Math.min(root.track-h, root.track-h * (root.viewport-height / Math.max(1px, root.content-height))))
+        : root.track-h;
+    property <length> travel: Math.max(1px, root.track-h - root.thumb-h);
+    property <float> scroll-ratio: root.needs-scroll
+        ? Math.max(0.0, Math.min(1.0, (-root.content-y) / root.max-scroll))
+        : 0.0;
+    property <length> thumb-y: 2px + root.travel * root.scroll-ratio;
+    property <bool> hot: touch.has-hover || touch.pressed || root.dragging;
+    property <length> thumb-w: root.compact
+        ? (root.hot ? 3px : 2px)
+        : (root.hot ? 6px : 4px);
+
+    property <bool> dragging: false;
+    property <length> drag-offset-y: 0px;
+
+    width: root.compact ? 5px : 10px;
+    background: transparent;
+    visible: root.needs-scroll;
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if (!root.needs-scroll) {
+                return;
+            }
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                root.dragging = true;
+                if (self.mouse-y >= root.thumb-y && self.mouse-y <= root.thumb-y + root.thumb-h) {
+                    root.drag-offset-y = self.mouse-y - root.thumb-y;
+                } else {
+                    root.drag-offset-y = root.thumb-h / 2;
+                    root.content-y = -root.max-scroll * Math.max(0.0, Math.min(1.0, (self.mouse-y - 2px - root.drag-offset-y) / root.travel));
+                    root.scrolled();
+                }
+            } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                root.dragging = false;
+            }
+        }
+        moved => {
+            if (root.dragging && root.needs-scroll) {
+                root.content-y = -root.max-scroll * Math.max(0.0, Math.min(1.0, (self.mouse-y - 2px - root.drag-offset-y) / root.travel));
+                root.scrolled();
+            }
+        }
+    }
+
+    Rectangle {
+        x: root.width - root.thumb-w - (root.compact ? 0px : 1px);
+        y: root.thumb-y;
+        width: root.thumb-w;
+        height: root.thumb-h;
+        border-radius: Theme.cmd-mode ? 0px : root.thumb-w / 2;
+        background: root.hot ? Theme.border : Theme.border-subtle;
+        animate width, background { duration: 120ms; easing: ease-out; }
+    }
+}
+
 export component BorderedPill inherits Rectangle {
     in property <bool> active: false;
     in property <length> corner-radius: Theme.radius-pill;

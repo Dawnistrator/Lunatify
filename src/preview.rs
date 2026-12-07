@@ -424,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn marquee_scrolls_overflowing_text_and_keeps_short_text_static() {
+    fn marquee_and_slim_scrollbar_regressions() {
         let platform = Rc::new(PreviewPlatform::new());
         struct Shared(Rc<PreviewPlatform>);
         impl Platform for Shared {
@@ -437,6 +437,7 @@ mod tests {
         }
         let _ = slint::platform::set_platform(Box::new(Shared(platform.clone())));
 
+        // --- A. MarqueeText regression ---
         let mini = MiniPlayerWindow::new().expect("create mini window");
         let adapter = platform.take_latest().expect("mini adapter");
         mini.global::<Theme>().set_theme_id(0);
@@ -465,5 +466,92 @@ mod tests {
             long_dwell, long_scrolled,
             "overflowing title/artist should scroll smoothly after dwell"
         );
+
+        // --- B. Overflowing SlimScrollBar regression (collapsed sidebar + long track table) ---
+        let app = AppWindow::new().expect("create app window");
+        let app_adapter = platform.take_latest().expect("app adapter");
+        let catalog = build_catalog(Path::new("assets/covers"));
+        let mut many_playlists = Vec::with_capacity(18);
+        for i in 0..18 {
+            let mut pl = catalog.playlists[i % catalog.playlists.len()].clone();
+            pl.id = i as i32;
+            pl.name = format!("Playlist #{:02} - {}", i + 1, pl.name).into();
+            pl.track_count = 100;
+            many_playlists.push(pl);
+        }
+        let mut many_tracks = Vec::with_capacity(36);
+        for i in 0..36 {
+            let mut tr = catalog.tracks[i % catalog.tracks.len()].clone();
+            tr.id = i as i32;
+            tr.uri = format!("spotify:track:test{i}").into();
+            many_tracks.push(tr);
+        }
+
+        app.global::<Theme>().set_theme_id(0);
+        app.set_current_track(many_tracks[0].clone());
+        app.set_playlists(ModelRc::new(VecModel::from(many_playlists)));
+        app.set_visible_tracks(ModelRc::new(VecModel::from(many_tracks)));
+        app.set_active_nav(3);
+        app.set_active_playlist_id(0);
+        app.set_active_playlist_name("Playlist #01 - Pitch Black Rotation".into());
+        app.set_playlists_expanded(true);
+        app.set_sidebar_collapsed(true);
+        app.set_auth_state(2);
+        app.set_user_display_name("Dawn".into());
+        app.set_auth_badge_text("PREMIUM".into());
+        app.set_track_table_content_y(0.0);
+
+        let top_buf = render_buffer(&platform, &app_adapter, app.window(), 1280, 760, Duration::from_millis(200));
+
+        if let Ok(dump_dir) = std::env::var("LUNATIFY_TEST_DUMP_DIR") {
+            let dir = Path::new(&dump_dir);
+            let _ = std::fs::create_dir_all(dir);
+            let _ = image::save_buffer(
+                dir.join("overflow-collapsed-pitch.png"),
+                &top_buf,
+                1280,
+                760,
+                image::ColorType::Rgb8,
+            );
+        }
+
+        // Scroll track table and verify viewport + custom scroll pill update cleanly.
+        app.set_track_table_content_y(-420.0);
+        let scrolled_buf = render_buffer(&platform, &app_adapter, app.window(), 1280, 760, Duration::from_millis(200));
+        assert_ne!(
+            top_buf, scrolled_buf,
+            "scrolling overflowing track table should update rows and SlimScrollBar"
+        );
+
+        if let Ok(dump_dir) = std::env::var("LUNATIFY_TEST_DUMP_DIR") {
+            let dir = Path::new(&dump_dir);
+            let _ = image::save_buffer(
+                dir.join("overflow-scrolled-pitch.png"),
+                &scrolled_buf,
+                1280,
+                760,
+                image::ColorType::Rgb8,
+            );
+            app.set_sidebar_collapsed(false);
+            app.set_track_table_content_y(0.0);
+            let exp_buf = render_buffer(&platform, &app_adapter, app.window(), 1280, 760, Duration::from_millis(200));
+            let _ = image::save_buffer(
+                dir.join("overflow-expanded-pitch.png"),
+                &exp_buf,
+                1280,
+                760,
+                image::ColorType::Rgb8,
+            );
+            app.global::<Theme>().set_theme_id(1);
+            app.set_sidebar_collapsed(true);
+            let cmd_buf = render_buffer(&platform, &app_adapter, app.window(), 1280, 760, Duration::from_millis(200));
+            let _ = image::save_buffer(
+                dir.join("overflow-collapsed-cmd.png"),
+                &cmd_buf,
+                1280,
+                760,
+                image::ColorType::Rgb8,
+            );
+        }
     }
 }

@@ -41,6 +41,7 @@ import {
 } from "icons.slint";
 import {
     MarqueeText,
+    SlimScrollBar,
     BorderedPill,
     IconCircleButton,
     CoverArtFrame,
@@ -698,87 +699,114 @@ export component AppWindow inherits Window {
                         }
 
                         // Playlists List (virtualized — full rows when expanded, album-art-only rail when collapsed)
-                        if root.playlists-expanded : sidebar-playlists-list := ListView {
+                        if root.playlists-expanded : Rectangle {
                             vertical-stretch: 1;
-                            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                            background: transparent;
 
-                            scrolled => {
-                                root.playlist-list-scrolled(
-                                    Math.max(0, Math.floor(-self.content-y / (root.sidebar-collapsed ? 52px : 44px))),
-                                    Math.max(12, Math.ceil(self.visible-height / (root.sidebar-collapsed ? 52px : 44px)))
-                                );
-                            }
+                            sidebar-playlists-list := ListView {
+                                x: 0px;
+                                y: 0px;
+                                width: 100%;
+                                height: 100%;
+                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
 
-                            for pl in root.playlists : Rectangle {
-                                height: root.sidebar-collapsed ? 52px : 44px;
-                                background: transparent;
+                                scrolled => {
+                                    root.playlist-list-scrolled(
+                                        Math.max(0, Math.floor(-self.content-y / (root.sidebar-collapsed ? 50px : 44px))),
+                                        Math.max(12, Math.ceil(self.visible-height / (root.sidebar-collapsed ? 50px : 44px)))
+                                    );
+                                }
 
-                                Rectangle {
-                                    property <length> left-pad: root.sidebar-collapsed ? 0px : 4px;
-                                    property <length> right-pad: (root.playlists.length * (root.sidebar-collapsed ? 52px : 44px) > sidebar-playlists-list.visible-height) ? 10px : 0px;
-                                    x: self.left-pad;
-                                    y: 0px;
-                                    width: Math.max(0px, parent.width - self.left-pad - self.right-pad);
-                                    height: root.sidebar-collapsed ? 46px : 38px;
-                                    border-radius: Theme.radius-sm;
-                                    border-width: 1px;
-                                    border-color: (root.active-nav == 3 && root.active-playlist-id == pl.id) ? Theme.border : (pl-touch.has-hover ? Theme.border-subtle : transparent);
-                                    background: (root.active-nav == 3 && root.active-playlist-id == pl.id) ? Theme.hover-bg : (pl-touch.has-hover ? Theme.surface-elevated : transparent);
+                                for pl in root.playlists : Rectangle {
+                                    height: root.sidebar-collapsed ? 50px : 44px;
+                                    background: transparent;
 
-                                    pl-touch := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => {
-                                            root.active-nav = 3;
-                                            root.active-playlist-id = pl.id;
-                                            root.karaoke-full = false;
-                                            root.search-query = "";
-                                            root.search-changed("");
-                                            root.select-playlist(pl.id);
+                                    Rectangle {
+                                        property <length> left-pad: root.sidebar-collapsed ? 0px : 4px;
+                                        property <length> right-pad: root.sidebar-collapsed
+                                            ? 0px
+                                            : ((root.playlists.length * 44px > sidebar-playlists-list.visible-height + 1px) ? 10px : 0px);
+                                        x: root.sidebar-collapsed ? (parent.width - self.width) / 2 : self.left-pad;
+                                        y: 0px;
+                                        width: root.sidebar-collapsed ? 44px : Math.max(0px, parent.width - self.left-pad - self.right-pad);
+                                        height: root.sidebar-collapsed ? 44px : 38px;
+                                        border-radius: Theme.radius-sm;
+                                        border-width: 1px;
+                                        border-color: (root.active-nav == 3 && root.active-playlist-id == pl.id) ? Theme.border : (pl-touch.has-hover ? Theme.border-subtle : transparent);
+                                        background: (root.active-nav == 3 && root.active-playlist-id == pl.id) ? Theme.hover-bg : (pl-touch.has-hover ? Theme.surface-elevated : transparent);
+
+                                        pl-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.active-nav = 3;
+                                                root.active-playlist-id = pl.id;
+                                                root.karaoke-full = false;
+                                                root.search-query = "";
+                                                root.search-changed("");
+                                                root.select-playlist(pl.id);
+                                            }
                                         }
-                                    }
 
-                                    if !root.sidebar-collapsed : HorizontalLayout {
-                                        padding-left: 6px;
-                                        padding-right: 8px;
-                                        spacing: 8px;
+                                        if !root.sidebar-collapsed : HorizontalLayout {
+                                            padding-left: 6px;
+                                            padding-right: 8px;
+                                            spacing: 8px;
 
-                                        CoverArtFrame {
-                                            width: 26px;
-                                            height: 26px;
+                                            CoverArtFrame {
+                                                width: 26px;
+                                                height: 26px;
+                                                y: (parent.height - self.height) / 2;
+                                                cover: pl.cover;
+                                                corner-radius: Theme.cmd-mode ? 0px : 5px;
+                                                frame-border: Theme.border-subtle;
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 1;
+                                                Text {
+                                                    text: pl.name;
+                                                    color: Theme.fg;
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: pl.track-count + " tracks";
+                                                    color: Theme.fg-muted;
+                                                    font-size: 11px;
+                                                    font-weight: 500;
+                                                }
+                                            }
+                                        }
+
+                                        if root.sidebar-collapsed : CoverArtFrame {
+                                            width: 38px;
+                                            height: 38px;
+                                            x: (parent.width - self.width) / 2;
                                             y: (parent.height - self.height) / 2;
                                             cover: pl.cover;
-                                            corner-radius: Theme.cmd-mode ? 0px : 5px;
-                                            frame-border: Theme.border-subtle;
-                                        }
-
-                                        VerticalLayout {
-                                            alignment: center;
-                                            horizontal-stretch: 1;
-                                            Text {
-                                                text: pl.name;
-                                                color: Theme.fg;
-                                                font-size: 12px;
-                                                font-weight: 600;
-                                                overflow: elide;
-                                            }
-                                            Text {
-                                                text: pl.track-count + " tracks";
-                                                color: Theme.fg-muted;
-                                                font-size: 11px;
-                                                font-weight: 500;
-                                            }
+                                            corner-radius: Theme.cmd-mode ? 0px : 6px;
+                                            frame-border: (root.active-nav == 3 && root.active-playlist-id == pl.id) ? Theme.border : Theme.border-subtle;
                                         }
                                     }
+                                }
+                            }
 
-                                    if root.sidebar-collapsed : CoverArtFrame {
-                                        width: 38px;
-                                        height: 38px;
-                                        x: (parent.width - self.width) / 2;
-                                        y: (parent.height - self.height) / 2;
-                                        cover: pl.cover;
-                                        corner-radius: Theme.cmd-mode ? 0px : 6px;
-                                        frame-border: (root.active-nav == 3 && root.active-playlist-id == pl.id) ? Theme.border : Theme.border-subtle;
-                                    }
+                            SlimScrollBar {
+                                x: parent.width - self.width;
+                                y: 0px;
+                                height: 100%;
+                                compact: root.sidebar-collapsed;
+                                content-y <=> sidebar-playlists-list.content-y;
+                                content-height: root.playlists.length * (root.sidebar-collapsed ? 50px : 44px);
+                                viewport-height: sidebar-playlists-list.visible-height;
+                                scrolled => {
+                                    root.playlist-list-scrolled(
+                                        Math.max(0, Math.floor(-sidebar-playlists-list.content-y / (root.sidebar-collapsed ? 50px : 44px))),
+                                        Math.max(12, Math.ceil(sidebar-playlists-list.visible-height / (root.sidebar-collapsed ? 50px : 44px)))
+                                    );
                                 }
                             }
                         }
@@ -2045,93 +2073,101 @@ export component AppWindow inherits Window {
                             }
 
                             // Track Table List (virtualized — Saved Tracks / Album Tracks / Playlist Tracks)
-                            if !(root.active-nav == 1 && root.library-tab == 1 && root.active-album-uri == "") && root.visible-tracks.length > 0 : track-table-list := ListView {
+                            if !(root.active-nav == 1 && root.library-tab == 1 && root.active-album-uri == "") && root.visible-tracks.length > 0 : Rectangle {
                                 vertical-stretch: 1;
-                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                content-y <=> root.track-table-content-y;
+                                background: transparent;
 
-                                scrolled => {
-                                    root.track-list-scrolled(
-                                        Math.max(0, Math.floor(-self.content-y / 58px)),
-                                        Math.max(12, Math.ceil(self.visible-height / 58px))
-                                    );
-                                }
+                                track-table-list := ListView {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: 100%;
+                                    height: 100%;
+                                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                                    content-y <=> root.track-table-content-y;
 
-                                for tr[idx] in root.visible-tracks : Rectangle {
-                                    property <bool> is-current: (tr.uri != "" && tr.uri == root.current-track.uri) || (tr.uri == "" && tr.id == root.current-track.id);
-                                    height: 58px;
-                                    background: transparent;
+                                    scrolled => {
+                                        root.track-list-scrolled(
+                                            Math.max(0, Math.floor(-self.content-y / 58px)),
+                                            Math.max(12, Math.ceil(self.visible-height / 58px))
+                                        );
+                                    }
 
-                                    Rectangle {
-                                        property <length> right-pad: (root.visible-tracks.length * 58px > track-table-list.visible-height) ? 12px : 0px;
-                                        x: 0px;
-                                        y: 0px;
-                                        width: Math.max(0px, parent.width - self.right-pad);
-                                        height: 52px;
-                                        border-radius: Theme.radius-sm;
-                                        border-width: 1px;
-                                        border-color: (parent.is-current || table-row-touch.has-hover) ? Theme.border : Theme.border-subtle;
-                                        background: parent.is-current ? Theme.surface-elevated : (table-row-touch.has-hover ? Theme.hover-bg : Theme.surface);
-                                        animate background, border-color { duration: 130ms; easing: ease-out; }
+                                    for tr[idx] in root.visible-tracks : Rectangle {
+                                        property <bool> is-current: (tr.uri != "" && tr.uri == root.current-track.uri) || (tr.uri == "" && tr.id == root.current-track.id);
+                                        height: 58px;
+                                        background: transparent;
 
-                                        table-row-touch := TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => { root.play-track(tr.id); }
-                                        }
+                                        Rectangle {
+                                            property <length> right-pad: (root.visible-tracks.length * 58px > track-table-list.visible-height + 1px) ? 12px : 0px;
+                                            x: 0px;
+                                            y: 0px;
+                                            width: Math.max(0px, parent.width - self.right-pad);
+                                            height: 52px;
+                                            border-radius: Theme.radius-sm;
+                                            border-width: 1px;
+                                            border-color: (parent.is-current || table-row-touch.has-hover) ? Theme.border : Theme.border-subtle;
+                                            background: parent.is-current ? Theme.surface-elevated : (table-row-touch.has-hover ? Theme.hover-bg : Theme.surface);
+                                            animate background, border-color { duration: 130ms; easing: ease-out; }
 
-                                        HorizontalLayout {
-                                            padding: 8px;
-                                            spacing: 10px;
-
-                                            Text {
-                                                width: 34px;
-                                                text: idx + 1;
-                                                color: Theme.fg-muted;
-                                                font-size: 11px;
-                                                vertical-alignment: center;
-                                                horizontal-alignment: center;
-                                            }
-
-                                            CoverArtFrame {
-                                                width: 36px;
-                                                height: 36px;
-                                                cover: tr.cover;
-                                                corner-radius: Theme.cmd-mode ? 0px : 6px;
-                                                frame-border: Theme.border-subtle;
-                                            }
-
-                                            VerticalLayout {
-                                                horizontal-stretch: 1;
-                                                alignment: center;
-                                                Text {
-                                                    text: tr.title;
-                                                    color: Theme.fg;
-                                                    font-size: 13px;
-                                                    font-weight: 700;
-                                                    overflow: elide;
-                                                }
-                                                Text {
-                                                    text: tr.artist + " • " + tr.album;
-                                                    color: Theme.fg-muted;
-                                                    font-size: 11px;
-                                                    overflow: elide;
-                                                }
-                                            }
-
-                                            Text {
-                                                width: 44px;
-                                                text: tr.duration-str;
-                                                color: Theme.fg-muted;
-                                                font-size: 11px;
-                                                horizontal-alignment: right;
-                                                vertical-alignment: center;
+                                            table-row-touch := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.play-track(tr.id); }
                                             }
 
                                             HorizontalLayout {
-                                                height: 28px;
-                                                y: (parent.height - self.height) / 2;
-                                                spacing: 8px;
-                                                horizontal-stretch: 0;
+                                                padding: 8px;
+                                                spacing: 10px;
+
+                                                Text {
+                                                    width: 34px;
+                                                    text: idx + 1;
+                                                    color: Theme.fg-muted;
+                                                    font-size: 11px;
+                                                    vertical-alignment: center;
+                                                    horizontal-alignment: center;
+                                                }
+
+                                                CoverArtFrame {
+                                                    width: 36px;
+                                                    height: 36px;
+                                                    cover: tr.cover;
+                                                    corner-radius: Theme.cmd-mode ? 0px : 6px;
+                                                    frame-border: Theme.border-subtle;
+                                                }
+
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    alignment: center;
+                                                    Text {
+                                                        text: tr.title;
+                                                        color: Theme.fg;
+                                                        font-size: 13px;
+                                                        font-weight: 700;
+                                                        overflow: elide;
+                                                    }
+                                                    Text {
+                                                        text: tr.artist + " • " + tr.album;
+                                                        color: Theme.fg-muted;
+                                                        font-size: 11px;
+                                                        overflow: elide;
+                                                    }
+                                                }
+
+                                                Text {
+                                                    width: 44px;
+                                                    text: tr.duration-str;
+                                                    color: Theme.fg-muted;
+                                                    font-size: 11px;
+                                                    horizontal-alignment: right;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                HorizontalLayout {
+                                                    height: 28px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    spacing: 8px;
+                                                    horizontal-stretch: 0;
 
                                                 IconCircleButton {
                                                     size: 28px;
@@ -2160,23 +2196,39 @@ export component AppWindow inherits Window {
                                                     }
                                                 }
 
-                                                BorderedPill {
-                                                    width: 74px;
-                                                    height: 28px;
-                                                    corner-radius: Theme.radius-sm;
-                                                    active: (tr.uri != "" && tr.uri == root.current-track.uri) || (tr.uri == "" && tr.id == root.current-track.id);
-                                                    clicked => { root.play-track(tr.id); }
-                                                    Text {
-                                                        text: ((tr.uri != "" && tr.uri == root.current-track.uri) || (tr.uri == "" && tr.id == root.current-track.id)) ? "Playing" : "Play";
-                                                        color: ((tr.uri != "" && tr.uri == root.current-track.uri) || (tr.uri == "" && tr.id == root.current-track.id)) ? Theme.inverted-fg : Theme.fg;
-                                                        font-size: 11px;
-                                                        font-weight: 700;
-                                                        horizontal-alignment: center;
-                                                        vertical-alignment: center;
+                                                    BorderedPill {
+                                                        width: 74px;
+                                                        height: 28px;
+                                                        corner-radius: Theme.radius-sm;
+                                                        active: (tr.uri != "" && tr.uri == root.current-track.uri) || (tr.uri == "" && tr.id == root.current-track.id);
+                                                        clicked => { root.play-track(tr.id); }
+                                                        Text {
+                                                            text: ((tr.uri != "" && tr.uri == root.current-track.uri) || (tr.uri == "" && tr.id == root.current-track.id)) ? "Playing" : "Play";
+                                                            color: ((tr.uri != "" && tr.uri == root.current-track.uri) || (tr.uri == "" && tr.id == root.current-track.id)) ? Theme.inverted-fg : Theme.fg;
+                                                            font-size: 11px;
+                                                            font-weight: 700;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
+                                    }
+                                }
+
+                                SlimScrollBar {
+                                    x: parent.width - self.width;
+                                    y: 0px;
+                                    height: 100%;
+                                    content-y <=> root.track-table-content-y;
+                                    content-height: root.visible-tracks.length * 58px;
+                                    viewport-height: track-table-list.visible-height;
+                                    scrolled => {
+                                        root.track-list-scrolled(
+                                            Math.max(0, Math.floor(-root.track-table-content-y / 58px)),
+                                            Math.max(12, Math.ceil(track-table-list.visible-height / 58px))
+                                        );
                                     }
                                 }
                             }
