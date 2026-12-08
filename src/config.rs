@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const DEFAULT_REDIRECT_PORT: u16 = 8888;
+pub const DEFAULT_AUDIO_BITRATE: i32 = 320;
 pub const MIN_CACHE_LIMIT_MB: i32 = 100;
 pub const MAX_CACHE_LIMIT_MB: i32 = 2048;
 pub const DEFAULT_SIDEBAR_WIDTH: i32 = 214;
@@ -26,6 +27,7 @@ pub struct AppConfig {
     pub redirect_port: u16,
     pub theme_id: i32,
     pub cache_limit_mb: i32,
+    pub audio_bitrate: i32,
     pub volume: f32,
     pub sidebar_width: i32,
     pub sidebar_collapsed: bool,
@@ -43,6 +45,7 @@ impl Default for AppConfig {
             redirect_port: DEFAULT_REDIRECT_PORT,
             theme_id: 0,
             cache_limit_mb: 500,
+            audio_bitrate: DEFAULT_AUDIO_BITRATE,
             volume: 0.78,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar_collapsed: false,
@@ -73,6 +76,7 @@ impl AppConfig {
             },
             theme_id: self.theme_id.clamp(0, 5),
             cache_limit_mb: self.cache_limit_mb.clamp(MIN_CACHE_LIMIT_MB, MAX_CACHE_LIMIT_MB),
+            audio_bitrate: normalize_audio_bitrate(self.audio_bitrate),
             volume,
             sidebar_width: self.sidebar_width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH),
             sidebar_collapsed: self.sidebar_collapsed,
@@ -122,6 +126,15 @@ pub enum ConfigError {
     Parse(#[from] toml::de::Error),
     #[error("config TOML serialize error: {0}")]
     Serialize(#[from] toml::ser::Error),
+}
+
+/// Normalize an audio streaming bitrate to a supported Spotify Vorbis tier (`96`, `160`, or `320` kbps).
+#[must_use]
+pub fn normalize_audio_bitrate(bitrate: i32) -> i32 {
+    match bitrate {
+        96 | 160 | 320 => bitrate,
+        _ => DEFAULT_AUDIO_BITRATE,
+    }
 }
 
 /// Build the Spotify OAuth loopback redirect URI for the configured port.
@@ -221,6 +234,7 @@ mod tests {
         assert_eq!(cfg.redirect_port, 8888);
         assert_eq!(cfg.theme_id, 0);
         assert_eq!(cfg.cache_limit_mb, 500);
+        assert_eq!(cfg.audio_bitrate, DEFAULT_AUDIO_BITRATE);
         assert!((0.0..=1.0).contains(&cfg.volume));
         assert_eq!(cfg.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
         assert!(!cfg.sidebar_collapsed);
@@ -241,6 +255,7 @@ mod tests {
             redirect_port: 8888,
             theme_id: 5,
             cache_limit_mb: 1024,
+            audio_bitrate: 160,
             volume: 0.65,
             sidebar_width: 280,
             sidebar_collapsed: true,
@@ -265,6 +280,7 @@ mod tests {
             redirect_port: 0,
             theme_id: 99,
             cache_limit_mb: 5000,
+            audio_bitrate: 128,
             volume: f32::NAN,
             sidebar_width: 40,
             sidebar_collapsed: false,
@@ -278,6 +294,7 @@ mod tests {
         assert_eq!(clean.redirect_port, DEFAULT_REDIRECT_PORT);
         assert_eq!(clean.theme_id, 5);
         assert_eq!(clean.cache_limit_mb, MAX_CACHE_LIMIT_MB);
+        assert_eq!(clean.audio_bitrate, DEFAULT_AUDIO_BITRATE);
         assert_eq!(clean.sidebar_width, MIN_SIDEBAR_WIDTH);
         assert_eq!(clean.right_drawer_width, MIN_RIGHT_DRAWER_WIDTH);
         assert!((clean.volume - 0.78).abs() < f32::EPSILON);
@@ -302,6 +319,7 @@ mod tests {
         assert_eq!(loaded.theme_id, 2);
         assert_eq!(loaded.redirect_port, 8888);
         assert_eq!(loaded.cache_limit_mb, 500);
+        assert_eq!(loaded.audio_bitrate, DEFAULT_AUDIO_BITRATE);
         assert_eq!(loaded.right_drawer_width, DEFAULT_RIGHT_DRAWER_WIDTH);
         assert!(loaded.spotify_client_id.is_empty());
     }

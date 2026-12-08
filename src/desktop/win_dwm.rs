@@ -22,6 +22,8 @@ mod imp {
     const SM_CYICON: i32 = 12;
     const SM_CXSMICON: i32 = 49;
     const SM_CYSMICON: i32 = 50;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
 
     #[link(name = "dwmapi")]
     unsafe extern "system" {
@@ -40,7 +42,9 @@ mod imp {
 
     #[link(name = "user32")]
     unsafe extern "system" {
+        fn BringWindowToTop(hwnd: *mut c_void) -> i32;
         fn GetSystemMetrics(n_index: i32) -> i32;
+        fn IsIconic(hwnd: *mut c_void) -> i32;
         fn LoadImageW(
             h_inst: *mut c_void,
             name: *const u16,
@@ -50,6 +54,8 @@ mod imp {
             fu_load: u32,
         ) -> *mut c_void;
         fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+        fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
     }
 
     fn border_colorref(theme_id: i32) -> u32 {
@@ -159,6 +165,27 @@ mod imp {
             }
         });
     }
+
+    /// Restore a minimized/hidden Win32 `HWND` and bring it into foreground focus.
+    pub fn focus_window(window: &slint::Window) {
+        window.with_winit_window(|winit_win| {
+            let Ok(handle) = winit_win.window_handle() else {
+                return;
+            };
+            let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+                return;
+            };
+            let hwnd = win32.hwnd.get() as *mut c_void;
+
+            // SAFETY: `hwnd` is a live Win32 HWND obtained from `winit_win.window_handle()`.
+            unsafe {
+                let cmd = if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW };
+                let _ = ShowWindow(hwnd, cmd);
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        });
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -167,6 +194,7 @@ mod imp {
     pub fn apply_window_icon(_window: &slint::Window) -> bool {
         true
     }
+    pub fn focus_window(_window: &slint::Window) {}
 }
 
-pub use imp::{apply_window_chrome, apply_window_icon};
+pub use imp::{apply_window_chrome, apply_window_icon, focus_window};

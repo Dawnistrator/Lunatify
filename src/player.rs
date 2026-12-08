@@ -209,6 +209,16 @@ pub enum PlayerEngineError {
     Command(String),
 }
 
+/// Map UI bitrate in kbps (`96`, `160`, `320`) into `librespot`'s `Bitrate` enum.
+#[must_use]
+pub fn bitrate_from_kbps(kbps: i32) -> Bitrate {
+    match kbps {
+        96 => Bitrate::Bitrate96,
+        160 => Bitrate::Bitrate160,
+        _ => Bitrate::Bitrate320,
+    }
+}
+
 /// Convert normalized UI volume `[0.0, 1.0]` into `librespot`'s `u16` scale.
 #[must_use]
 pub fn volume_f32_to_u16(volume: f32) -> u16 {
@@ -372,6 +382,7 @@ impl SpotifyPlayerEngine {
         credentials: Credentials,
         device_id: Option<String>,
         initial_volume: f32,
+        bitrate: Bitrate,
         cache: &CacheManager,
     ) -> Result<(Self, PlayerEventChannel, oneshot::Receiver<()>), PlayerEngineError> {
         // Keep `SessionConfig::default().client_id` so librespot Login5 accepts playback credentials.
@@ -398,7 +409,7 @@ impl SpotifyPlayerEngine {
         mixer.set_volume(initial_vol_u16);
 
         let player_config = PlayerConfig {
-            bitrate: Bitrate::Bitrate320,
+            bitrate,
             gapless: true,
             normalisation: true,
             normalisation_type: NormalisationType::Auto,
@@ -553,6 +564,17 @@ impl SpotifyPlayerEngine {
         start_index: usize,
         flush_audio: bool,
     ) -> Result<(), PlayerEngineError> {
+        self.load_tracks_with_options(uris, start_index, 0, true, flush_audio)
+    }
+
+    pub fn load_tracks_with_options(
+        &self,
+        uris: Vec<String>,
+        start_index: usize,
+        seek_to_ms: u32,
+        start_playing: bool,
+        flush_audio: bool,
+    ) -> Result<(), PlayerEngineError> {
         if uris.is_empty() {
             return Err(PlayerEngineError::Command("no tracks to load".to_owned()));
         }
@@ -565,7 +587,8 @@ impl SpotifyPlayerEngine {
             .load(LoadRequest::from_tracks(
                 uris,
                 LoadRequestOptions {
-                    start_playing: true,
+                    start_playing,
+                    seek_to: seek_to_ms,
                     playing_track: Some(PlayingTrack::Index(idx)),
                     ..Default::default()
                 },
@@ -870,5 +893,14 @@ mod tests {
         assert!(!generated.is_empty());
         assert_eq!(generated.len(), 36);
         assert_ne!(generated, ensure_device_id(""));
+    }
+
+    #[test]
+    fn bitrate_from_kbps_maps_supported_tiers() {
+        assert_eq!(bitrate_from_kbps(96), Bitrate::Bitrate96);
+        assert_eq!(bitrate_from_kbps(160), Bitrate::Bitrate160);
+        assert_eq!(bitrate_from_kbps(320), Bitrate::Bitrate320);
+        assert_eq!(bitrate_from_kbps(128), Bitrate::Bitrate320);
+        assert_eq!(bitrate_from_kbps(-1), Bitrate::Bitrate320);
     }
 }

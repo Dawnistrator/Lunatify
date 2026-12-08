@@ -1,6 +1,6 @@
 ; Lunatify Windows 11 Installer (Inno Setup 6)
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.1"
+  #define MyAppVersion "1.1.2"
 #endif
 
 #define MyAppName "Lunatify"

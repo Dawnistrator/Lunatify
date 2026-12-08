@@ -167,8 +167,8 @@ Every preset bundles four static TrueType weights (`Regular`, `Medium`, `SemiBol
 
 Download either package from the [Releases](https://github.com/Dawnistrator/Lunatify/releases) page (both include `lunatify.exe`, bundled fonts, preview covers, and licenses, with no extra runtime or VC++ Redistributable required):
 
-- **Installer (`Lunatify-1.1.1-windows-x86_64-setup.exe`):** Installs per-user by default (or system-wide via dialog) with Start Menu / Desktop shortcuts and a standard Windows uninstaller.
-- **Portable (`Lunatify-1.1.1-windows-x86_64-portable.zip`):** Extract anywhere and run `lunatify.exe` directly.
+- **Installer (`Lunatify-1.1.2-windows-x86_64-setup.exe`):** Installs per-user by default (or system-wide via dialog) with Start Menu / Desktop shortcuts and a standard Windows uninstaller.
+- **Portable (`Lunatify-1.1.2-windows-x86_64-portable.zip`):** Extract anywhere and run `lunatify.exe` directly.
 
 ### Build from Source
 

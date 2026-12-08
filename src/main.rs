@@ -696,6 +696,7 @@ fn show_and_focus_main_window(app: &AppWindow, state: &mut AppState) {
         winit_win.set_minimized(false);
         winit_win.focus_window();
     });
+    win_dwm::focus_window(app.window());
     let theme_id = app.global::<Theme>().get_theme_id();
     win_dwm::apply_window_chrome(app.window(), theme_id, app.get_is_maximized());
     win_dwm::apply_window_icon(app.window());
@@ -1399,9 +1400,18 @@ fn run_interactive(
     sans_font: &str,
     mono_font: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut instance_guard = match desktop::single_instance::SingleInstanceGuard::try_acquire() {
+        desktop::single_instance::SingleInstanceAcquire::Primary(guard) => guard,
+        desktop::single_instance::SingleInstanceAcquire::AlreadyRunning => {
+            tracing::info!("Lunatify is already running; focused existing window");
+            return Ok(());
+        }
+    };
+
     let cfg = config::load_or_default();
     let initial_theme_id = cfg.theme_id;
     let initial_cache_limit = cfg.cache_limit_mb;
+    let initial_audio_bitrate = cfg.audio_bitrate;
     let initial_volume = cfg.volume;
     let initial_client_id = cfg.spotify_client_id.clone();
     let initial_redirect_port = cfg.redirect_port;
@@ -1497,6 +1507,7 @@ fn run_interactive(
     app.set_visible_tracks(ModelRc::from(visible_tracks_model));
     app.set_playlists(ModelRc::from(playlists_model));
     let desktop_actions = DesktopActionQueue::new(app.as_weak());
+    instance_guard.start_listener(desktop_actions.clone());
     let desktop_bridges: Rc<RefCell<Option<DesktopBridges>>> = Rc::new(RefCell::new(None));
     let core = Rc::new(CoreHandle::spawn(
         app.as_weak(),
@@ -1512,6 +1523,7 @@ fn run_interactive(
     }
 
     app.set_volume(initial_volume);
+    app.set_audio_bitrate(initial_audio_bitrate);
     app.set_cache_used_mb(initial_usage.total_mb_rounded());
     app.set_cache_breakdown_text(initial_usage.breakdown_text().into());
     app.set_spotify_client_id(initial_client_id.clone().into());
@@ -2960,6 +2972,22 @@ fn run_interactive(
         });
     }
     {
+        let state = state.clone();
+        let core = core.clone();
+        let app_weak = app.as_weak();
+        app.on_set_audio_bitrate(move |kbps| {
+            if let Some(app) = app_weak.upgrade() {
+                let normalized = config::normalize_audio_bitrate(kbps);
+                {
+                    let mut st = state.borrow_mut();
+                    st.config.audio_bitrate = normalized;
+                }
+                app.set_audio_bitrate(normalized);
+                core.send(CoreCommand::SetAudioBitrate(normalized));
+            }
+        });
+    }
+    {
         let core = core.clone();
         app.on_clear_cache(move || {
             core.send(CoreCommand::ClearCache);
@@ -3430,6 +3458,7 @@ fn run_interactive(
         b.shutdown();
     }
     core.shutdown();
+    drop(instance_guard);
     Ok(())
 }
 

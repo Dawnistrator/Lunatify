@@ -1,4 +1,5 @@
 pub mod hotkeys;
+pub mod single_instance;
 pub mod smtc;
 pub mod tray;
 pub mod win_dwm;

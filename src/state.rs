@@ -164,6 +164,7 @@ pub enum CoreCommand {
     },
     FetchCovers(Vec<String>),
     SetCacheLimitMb(i32),
+    SetAudioBitrate(i32),
     ClearCache,
     Shutdown,
 }
@@ -191,6 +192,13 @@ struct ConnectStartOutcome {
     generation: u64,
     source: ConnectSource,
     result: Result<(SpotifyPlayerEngine, PlayerEventChannel, oneshot::Receiver<()>), PlayerEngineError>,
+}
+
+struct PendingResume {
+    uris: Vec<String>,
+    start_index: usize,
+    seek_to_ms: u32,
+    start_playing: bool,
 }
 
 struct PlaybackOAuthOutcome {
@@ -776,22 +784,29 @@ fn spawn_catalog_sync(
     })
 }
 
-fn spawn_engine_start(
-    credentials: Credentials,
+struct EngineStartConfig {
     source: ConnectSource,
     device_id: String,
     volume: f32,
-    cache: CacheManager,
+    bitrate_kbps: i32,
     connect_gen: u64,
+}
+
+fn spawn_engine_start(
+    credentials: Credentials,
+    cfg: EngineStartConfig,
+    cache: CacheManager,
     connect_tx: mpsc::Sender<ConnectStartOutcome>,
 ) {
     tokio::spawn(async move {
-        let dev_id = (!device_id.trim().is_empty()).then_some(device_id);
-        let outcome = SpotifyPlayerEngine::start(credentials, dev_id, volume, &cache).await;
+        let dev_id = (!cfg.device_id.trim().is_empty()).then_some(cfg.device_id);
+        let bitrate = player::bitrate_from_kbps(cfg.bitrate_kbps);
+        let outcome =
+            SpotifyPlayerEngine::start(credentials, dev_id, cfg.volume, bitrate, &cache).await;
         let _ = connect_tx
             .send(ConnectStartOutcome {
-                generation: connect_gen,
-                source,
+                generation: cfg.connect_gen,
+                source: cfg.source,
                 result: outcome,
             })
             .await;
@@ -835,9 +850,10 @@ async fn run_coordinator(
     let mut connect_generation: u64 = 0;
     let mut reconnect_deadline: Option<TokioInstant> = None;
     let mut reconnect_attempts: u32 = 0;
-    let mut pending_resume_window: Option<(Vec<String>, usize)> = None;
+    let mut pending_resume: Option<PendingResume> = None;
 
     let cover_generation = Arc::new(AtomicU64::new(0));
+    let mut current_live_uri: Option<String> = None;
     let mut current_live_duration_ms: u32 = 0;
     let mut live_position_ms: u32 = 0;
     let mut has_loaded_track = false;
@@ -1062,7 +1078,10 @@ async fn run_coordinator(
                             push_playback_auth_ui(
                                 &app_weak,
                                 PlaybackAuthUiState::Ready,
-                                "Lunatify (PC) ready • Saved in Windows Credential Manager",
+                                format!(
+                                    "Lunatify (PC) ready • {} kbps • Saved in Windows Credential Manager",
+                                    current_config.audio_bitrate
+                                ),
                             );
                         } else if active_session.is_some() {
                             let _ = ensure_zeroconf_running(
@@ -1120,7 +1139,7 @@ async fn run_coordinator(
                         spirc_exited_rx = None;
                         reconnect_deadline = None;
                         reconnect_attempts = 0;
-                        pending_resume_window = None;
+                        pending_resume = None;
                         eot_watchdog_deadline = None;
                         eot_expected_next_playing = false;
                         user_paused = false;
@@ -1134,6 +1153,7 @@ async fn run_coordinator(
                         }
 
                         has_loaded_track = false;
+                        current_live_uri = None;
                         current_live_duration_ms = 0;
                         live_position_ms = 0;
                         bootstrap_tracks.clear();
@@ -1405,13 +1425,23 @@ async fn run_coordinator(
                         if let Some(engine) = player_engine.as_ref() {
                             if let Err(err) = engine.load_tracks(window_uris.clone(), window_start) {
                                 if engine.is_session_invalid() {
-                                    pending_resume_window = Some((window_uris, window_start));
+                                    pending_resume = Some(PendingResume {
+                                        uris: window_uris,
+                                        start_index: window_start,
+                                        seek_to_ms: 0,
+                                        start_playing: true,
+                                    });
                                     reconnect_deadline = Some(TokioInstant::now());
                                 }
                                 push_status_banner(&app_weak, format!("Playback error: {err}"));
                             }
                         } else if active_session.is_some() {
-                            pending_resume_window = Some((window_uris, window_start));
+                            pending_resume = Some(PendingResume {
+                                uris: window_uris,
+                                start_index: window_start,
+                                seek_to_ms: 0,
+                                start_playing: true,
+                            });
                             if reconnect_deadline.is_some() {
                                 push_status_banner(&app_weak, "Reconnecting audio engine...");
                             } else {
@@ -1708,6 +1738,95 @@ async fn run_coordinator(
                             }
                         });
                     }
+                    CoreCommand::SetAudioBitrate(raw_kbps) => {
+                        let kbps = crate::config::normalize_audio_bitrate(raw_kbps);
+                        if current_config.audio_bitrate == kbps {
+                            continue;
+                        }
+                        current_config.audio_bitrate = kbps;
+                        let cfg_to_save = current_config.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = tokio::task::spawn_blocking(move || cfg_to_save.save())
+                                .await
+                                .map_err(|e| e.to_string())
+                                .and_then(|r| r.map_err(|e| e.to_string()))
+                            {
+                                tracing::warn!(error = %err, "failed to save config.toml");
+                            }
+                        });
+
+                        if let Some(old_engine) = player_engine.take() {
+                            let reusable = old_engine.reusable_credentials();
+                            let creds = match reusable {
+                                Some(c) => Some(c),
+                                None => auth::load_playback_creds(playback_store.clone())
+                                    .await
+                                    .ok()
+                                    .flatten(),
+                            };
+
+                            if let Some(creds) = creds {
+                                if has_loaded_track {
+                                    let resume_target = queue_ctrl
+                                        .current_window(MAX_PLAYBACK_WINDOW)
+                                        .or_else(|| current_live_uri.clone().map(|u| (vec![u], 0)));
+                                    if let Some((uris, start_index)) = resume_target {
+                                        pending_resume = Some(PendingResume {
+                                            uris,
+                                            start_index,
+                                            seek_to_ms: live_position_ms,
+                                            start_playing: !user_paused,
+                                        });
+                                    }
+                                }
+                                old_engine.shutdown();
+                                player_events = None;
+                                spirc_exited_rx = None;
+                                reconnect_deadline = None;
+                                reconnect_attempts = 0;
+                                eot_watchdog_deadline = None;
+                                connect_generation = connect_generation.wrapping_add(1);
+                                let dev_id = player::ensure_device_id(&current_config.device_id);
+                                current_config.device_id = dev_id.clone();
+
+                                spawn_engine_start(
+                                    creds,
+                                    EngineStartConfig {
+                                        source: ConnectSource::Stored,
+                                        device_id: dev_id,
+                                        volume: current_config.volume,
+                                        bitrate_kbps: kbps,
+                                        connect_gen: connect_generation,
+                                    },
+                                    cache.clone(),
+                                    connect_tx.clone(),
+                                );
+                                push_connect_status_ui(
+                                    &app_weak,
+                                    false,
+                                    false,
+                                    "Audio: Switching...",
+                                    Some(format!("Switching audio quality to {kbps} kbps...")),
+                                );
+                                push_playback_auth_ui(
+                                    &app_weak,
+                                    PlaybackAuthUiState::Linking,
+                                    format!("Applying {kbps} kbps Ogg Vorbis..."),
+                                );
+                            } else {
+                                player_engine = Some(old_engine);
+                                push_status_banner(
+                                    &app_weak,
+                                    format!("Audio quality set to {kbps} kbps (applies on reconnect)"),
+                                );
+                            }
+                        } else {
+                            push_status_banner(
+                                &app_weak,
+                                format!("Audio quality set to {kbps} kbps"),
+                            );
+                        }
+                    }
                     CoreCommand::ClearCache => {
                         let cache_cl = cache.clone();
                         let app_cl = app_weak.clone();
@@ -1823,11 +1942,14 @@ async fn run_coordinator(
                             Ok(Some(saved_creds)) => {
                                 spawn_engine_start(
                                     saved_creds,
-                                    ConnectSource::Stored,
-                                    ensured_device_id,
-                                    current_config.volume,
+                                    EngineStartConfig {
+                                        source: ConnectSource::Stored,
+                                        device_id: ensured_device_id,
+                                        volume: current_config.volume,
+                                        bitrate_kbps: current_config.audio_bitrate,
+                                        connect_gen: connect_generation,
+                                    },
                                     cache.clone(),
-                                    connect_generation,
                                     connect_tx.clone(),
                                 );
                                 push_connect_status_ui(
@@ -2190,11 +2312,14 @@ async fn run_coordinator(
 
                         spawn_engine_start(
                             Credentials::with_access_token(playback_token),
-                            ConnectSource::PlaybackOAuth,
-                            dev_id,
-                            current_config.volume,
+                            EngineStartConfig {
+                                source: ConnectSource::PlaybackOAuth,
+                                device_id: dev_id,
+                                volume: current_config.volume,
+                                bitrate_kbps: current_config.audio_bitrate,
+                                connect_gen: connect_generation,
+                            },
                             cache.clone(),
-                            connect_generation,
                             connect_tx.clone(),
                         );
                         push_playback_auth_ui(
@@ -2263,11 +2388,14 @@ async fn run_coordinator(
 
                         spawn_engine_start(
                             creds,
-                            ConnectSource::Zeroconf,
-                            dev_id,
-                            current_config.volume,
+                            EngineStartConfig {
+                                source: ConnectSource::Zeroconf,
+                                device_id: dev_id,
+                                volume: current_config.volume,
+                                bitrate_kbps: current_config.audio_bitrate,
+                                connect_gen: connect_generation,
+                            },
                             cache.clone(),
-                            connect_generation,
                             connect_tx.clone(),
                         );
                         push_playback_auth_ui(
@@ -2326,15 +2454,21 @@ async fn run_coordinator(
                                 let _ = tokio::task::spawn_blocking(move || cfg_save.save()).await;
                             });
                         }
+                        if queue_ctrl.shuffle_on {
+                            let _ = engine.set_shuffle(true);
+                        }
+                        if queue_ctrl.repeat_mode != 0 {
+                            let _ = engine.set_repeat_mode(queue_ctrl.repeat_mode);
+                        }
                         player_engine = Some(engine);
                         player_events = Some(events);
                         spirc_exited_rx = Some(exit_rx);
 
-                        let resuming = pending_resume_window.take();
+                        let resuming = pending_resume.take();
                         push_connect_status_ui(
                             &app_weak,
                             true,
-                            resuming.is_some(),
+                            resuming.as_ref().is_some_and(|r| r.start_playing),
                             "Connect: Lunatify (PC)",
                             Some(if resuming.is_some() {
                                 "Audio engine reconnected: resuming playback".to_owned()
@@ -2345,15 +2479,24 @@ async fn run_coordinator(
                         push_playback_auth_ui(
                             &app_weak,
                             PlaybackAuthUiState::Ready,
-                            "Lunatify (PC) ready • Saved in Windows Credential Manager",
+                            format!(
+                                "Lunatify (PC) ready • {} kbps • Saved in Windows Credential Manager",
+                                current_config.audio_bitrate
+                            ),
                         );
 
-                        if let Some((win, start)) = resuming
+                        if let Some(resume) = resuming
                             && let Some(eng) = player_engine.as_ref()
                         {
-                            user_paused = false;
-                            eot_expected_next_playing = true;
-                            if let Err(err) = eng.load_tracks(win, start) {
+                            user_paused = !resume.start_playing;
+                            eot_expected_next_playing = resume.start_playing;
+                            if let Err(err) = eng.load_tracks_with_options(
+                                resume.uris,
+                                resume.start_index,
+                                resume.seek_to_ms,
+                                resume.start_playing,
+                                true,
+                            ) {
                                 tracing::warn!(error = %err, "failed to resume playback after reconnect");
                             }
                         }
@@ -2438,7 +2581,7 @@ async fn run_coordinator(
                 }
                 player_events = None;
                 eot_watchdog_deadline = None;
-                if !user_paused && pending_resume_window.is_none() {
+                if !user_paused && pending_resume.is_none() {
                     if let Some((win, start, queue_snap)) =
                         queue_ctrl.advance_next(MAX_PLAYBACK_WINDOW, false)
                     {
@@ -2450,9 +2593,19 @@ async fn run_coordinator(
                                 UiUpdate::LiveQueueUpdated(snapshot),
                             );
                         }
-                        pending_resume_window = Some((win, start));
-                    } else if let Some(cur_win) = queue_ctrl.current_window(MAX_PLAYBACK_WINDOW) {
-                        pending_resume_window = Some(cur_win);
+                        pending_resume = Some(PendingResume {
+                            uris: win,
+                            start_index: start,
+                            seek_to_ms: 0,
+                            start_playing: !user_paused,
+                        });
+                    } else if let Some((win, start)) = queue_ctrl.current_window(MAX_PLAYBACK_WINDOW) {
+                        pending_resume = Some(PendingResume {
+                            uris: win,
+                            start_index: start,
+                            seek_to_ms: live_position_ms,
+                            start_playing: !user_paused,
+                        });
                     }
                 }
                 if active_session.is_some() {
@@ -2485,11 +2638,14 @@ async fn run_coordinator(
                         current_config.device_id = dev_id.clone();
                         spawn_engine_start(
                             saved_creds,
-                            ConnectSource::Stored,
-                            dev_id,
-                            current_config.volume,
+                            EngineStartConfig {
+                                source: ConnectSource::Stored,
+                                device_id: dev_id,
+                                volume: current_config.volume,
+                                bitrate_kbps: current_config.audio_bitrate,
+                                connect_gen: connect_generation,
+                            },
                             cache.clone(),
-                            connect_generation,
                             connect_tx.clone(),
                         );
                     }
@@ -2538,7 +2694,12 @@ async fn run_coordinator(
                         eot_expected_next_playing = true;
                         if let Err(err) = engine.load_tracks_with_flush(win.clone(), start, false) {
                             tracing::warn!(error = %err, "watchdog load_tracks failed; triggering Spirc reconnect");
-                            pending_resume_window = Some((win, start));
+                            pending_resume = Some(PendingResume {
+                                uris: win,
+                                start_index: start,
+                                seek_to_ms: 0,
+                                start_playing: !user_paused,
+                            });
                             if let Some(dead) = player_engine.take() {
                                 dead.shutdown();
                             }
@@ -2547,7 +2708,12 @@ async fn run_coordinator(
                             reconnect_deadline = Some(TokioInstant::now());
                         }
                     } else if active_session.is_some() {
-                        pending_resume_window = Some((win, start));
+                        pending_resume = Some(PendingResume {
+                            uris: win,
+                            start_index: start,
+                            seek_to_ms: 0,
+                            start_playing: !user_paused,
+                        });
                         if reconnect_deadline.is_none() {
                             reconnect_deadline = Some(TokioInstant::now());
                         }
@@ -2594,6 +2760,7 @@ async fn run_coordinator(
 
                         has_loaded_track = true;
                         eot_watchdog_deadline = None;
+                        current_live_uri = Some(info.uri.clone());
                         current_live_duration_ms = info.duration_ms;
                         live_position_ms = 0;
                         queue_ctrl.sync_playing_uri(&info.uri);

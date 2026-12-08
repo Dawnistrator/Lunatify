@@ -263,6 +263,7 @@ pub fn render_all_previews(
     app.set_playback_status_detail(
         "Sign in to link audio engine (Authorize Audio or Spotify Connect).".into(),
     );
+    app.set_audio_bitrate(320);
     app.set_show_settings(true);
     app.set_show_client_id_tutorial(false);
     render_window_to_png(
